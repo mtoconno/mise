@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -44,6 +45,7 @@ type Manager struct {
 	mu          sync.Mutex
 	probes      map[string]*liveProbe
 	engine      *liveEngine
+	gauges      map[string]*liveGauge
 	lastReading time.Time
 
 	active     *store.Cook
@@ -67,6 +69,38 @@ type liveProbe struct {
 	P          telemetry.Probe
 	Seen       time.Time
 	StatusSeen time.Time
+	// Per-sensor low/high/average since StatsSince (the cook's start, or
+	// when the probe was first heard), for the probe detail view.
+	Stats      [8]sensorStats
+	StatsSince time.Time
+}
+
+type sensorStats struct {
+	Min, Max, Sum float64
+	N             int
+}
+
+func (lp *liveProbe) resetStats(now time.Time) {
+	lp.Stats, lp.StatsSince = [8]sensorStats{}, now
+}
+
+func (lp *liveProbe) addStats() {
+	for i, t := range lp.P.TempsF {
+		s := &lp.Stats[i]
+		if s.N == 0 || t < s.Min {
+			s.Min = t
+		}
+		if s.N == 0 || t > s.Max {
+			s.Max = t
+		}
+		s.Sum += t
+		s.N++
+	}
+}
+
+type liveGauge struct {
+	G    telemetry.Gauge
+	Seen time.Time
 }
 
 type liveEngine struct {
@@ -128,6 +162,7 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 	m := &Manager{
 		cfg: cfg, st: cfg.Store, log: cfg.Log,
 		probes: map[string]*liveProbe{},
+		gauges: map[string]*liveGauge{},
 		subs:   map[chan []byte]struct{}{},
 	}
 	params, err := m.st.ModelParams(ctx)
@@ -219,7 +254,7 @@ func (m *Manager) Ingest(r telemetry.Reading) {
 	if p := r.Probe; p != nil {
 		lp := m.probes[p.Serial]
 		if lp == nil {
-			lp = &liveProbe{}
+			lp = &liveProbe{StatsSince: now}
 			m.probes[p.Serial] = lp
 			m.log.Info("probe discovered", "serial", p.Serial)
 		}
@@ -231,6 +266,19 @@ func (m *Manager) Ingest(r telemetry.Reading) {
 			} else if prev != nil && now.Sub(lp.StatusSeen) < 30*time.Second {
 				lp.P.Prediction = prev // adverts carry no prediction; keep the last one
 			}
+			lp.addStats()
+			m.joinCookLocked(lp)
+		}
+	}
+	if g := r.Gauge; g != nil {
+		lg := m.gauges[g.Serial]
+		if lg == nil {
+			lg = &liveGauge{}
+			m.gauges[g.Serial] = lg
+			m.log.Info("gauge discovered", "serial", g.Serial)
+		}
+		if lg.Seen.IsZero() || !now.Before(lg.Seen) {
+			lg.G, lg.Seen = *g, now
 		}
 	}
 	if e := r.Engine; e != nil {
@@ -289,6 +337,11 @@ func (m *Manager) forgetStaleLocked(now time.Time) {
 			delete(m.probes, serial)
 		}
 	}
+	for serial, lg := range m.gauges {
+		if now.Sub(lg.Seen) > forgetAfter {
+			delete(m.gauges, serial)
+		}
+	}
 	if m.engine != nil && now.Sub(m.engine.Seen) > forgetAfter {
 		m.engine = nil
 	}
@@ -314,33 +367,128 @@ type Current struct {
 	FanPct      *float64 `json:"fan_pct"`
 	FanState    string   `json:"fan_state"`
 	LidOpen     bool     `json:"lid_open"`
-	ProbeSerial string   `json:"probe_serial"`
+	ProbeSerial string   `json:"probe_serial"`          // the probe driving the estimate (coldest)
+	ProbeID     int      `json:"probe_id,omitempty"`    // its 1-8 ID
+	CoreSensor  int      `json:"core_sensor,omitempty"` // its core sensor, T1..T6
+	// NotInserted: no probe says it's in meat yet, so these are the
+	// probes we can hear (out on the counter, say).
+	NotInserted bool `json:"not_inserted,omitempty"`
+	// Probes lists every probe in the meat when there is more than one.
+	Probes []ProbeTemp `json:"probes,omitempty"`
+}
+
+// ProbeTemp is one probe's reading, for cooks with several probes.
+type ProbeTemp struct {
+	Serial     string  `json:"serial"`
+	ProbeID    int     `json:"probe_id"` // 1-8, as set on the probe
+	CoreF      float64 `json:"core_f"`
+	CoreSensor int     `json:"core_sensor,omitempty"` // T1..T6 the probe reads as core
+	Driving    bool    `json:"driving"`               // coldest: the one the estimate follows
 }
 
 func f64(v float64) *float64 { return &v }
 
-func (m *Manager) selectedProbeLocked(now time.Time) *liveProbe {
-	if m.active != nil && m.active.ProbeSerial != "" {
-		if lp := m.probes[m.active.ProbeSerial]; lp != nil && now.Sub(lp.Seen) < freshFor {
-			return lp
-		}
+// cookSerials is the set of probes a cook uses (stored comma-separated in
+// probe_serial; empty means "any probe", for cooks from older versions).
+func cookSerials(c *store.Cook) []string {
+	if c == nil || strings.TrimSpace(c.ProbeSerial) == "" {
 		return nil
 	}
-	var best *liveProbe
-	for _, lp := range m.probes {
-		if now.Sub(lp.Seen) < freshFor && (best == nil || lp.P.Serial < best.P.Serial) {
-			best = lp
+	var out []string
+	for _, s := range strings.Split(c.ProbeSerial, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
 		}
 	}
-	return best
+	return out
+}
+
+// joinCookLocked adds a probe to the active cook when it reports being in
+// meat but isn't one of the cook's probes yet: a second probe pushed into
+// the same cut after the cook started.
+func (m *Manager) joinCookLocked(lp *liveProbe) {
+	want := cookSerials(m.active)
+	pr := lp.P.Prediction
+	if len(want) == 0 || pr == nil || pr.State == "not_inserted" || slices.Contains(want, lp.P.Serial) {
+		return
+	}
+	if len(want) >= maxProbes {
+		return
+	}
+	updated := *m.active
+	updated.ProbeSerial = strings.Join(append(want, lp.P.Serial), ",")
+	if err := m.st.UpdateCook(context.Background(), &updated); err != nil {
+		m.log.Warn("adding probe to cook", "serial", lp.P.Serial, "err", err)
+		return
+	}
+	*m.active = updated
+	m.log.Info("probe joined the cook", "serial", lp.P.Serial, "id", updated.ID)
+}
+
+func notInserted(lp *liveProbe) bool {
+	return lp.P.Prediction != nil && lp.P.Prediction.State == "not_inserted"
+}
+
+// inUseLocked returns the probes in the meat, coldest first: the active
+// cook's probes, or (with no cook) every probe heard recently. Probes not
+// heard for freshFor are left out, and so are ones reported as not inserted,
+// unless none is inserted: then all the fresh ones are returned, so a probe
+// lying on the counter still shows its temperature.
+func (m *Manager) inUseLocked(now time.Time) []*liveProbe {
+	var out, loose []*liveProbe
+	add := func(lp *liveProbe) {
+		switch {
+		case lp == nil || now.Sub(lp.Seen) >= freshFor:
+		case notInserted(lp):
+			loose = append(loose, lp)
+		default:
+			out = append(out, lp)
+		}
+	}
+	if want := cookSerials(m.active); len(want) > 0 {
+		for _, s := range want {
+			add(m.probes[s])
+		}
+	} else {
+		for _, lp := range m.probes {
+			add(lp)
+		}
+	}
+	if len(out) == 0 {
+		out = loose
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].P.CoreF != out[j].P.CoreF {
+			return out[i].P.CoreF < out[j].P.CoreF
+		}
+		return out[i].P.Serial < out[j].P.Serial
+	})
+	return out
+}
+
+// drivingProbeLocked is the coldest probe in use: with two probes in one
+// cut, the meat is done when its coldest spot is.
+func (m *Manager) drivingProbeLocked(now time.Time) *liveProbe {
+	if ps := m.inUseLocked(now); len(ps) > 0 {
+		return ps[0]
+	}
+	return nil
 }
 
 func (m *Manager) currentLocked(now time.Time) Current {
 	var c Current
-	lp := m.selectedProbeLocked(now)
-	if lp != nil {
+	ps := m.inUseLocked(now)
+	if len(ps) > 0 {
+		lp := ps[0]
 		c.MeatF, c.SurfaceF = f64(lp.P.CoreF), f64(lp.P.SurfaceF)
-		c.ProbeSerial = lp.P.Serial
+		c.ProbeSerial, c.ProbeID = lp.P.Serial, lp.P.ProbeID
+		c.CoreSensor = lp.P.CoreSensor
+		c.NotInserted = notInserted(lp)
+	}
+	if len(ps) > 1 {
+		for i, lp := range ps {
+			c.Probes = append(c.Probes, ProbeTemp{Serial: lp.P.Serial, ProbeID: lp.P.ProbeID, CoreF: lp.P.CoreF, CoreSensor: lp.P.CoreSensor, Driving: i == 0})
+		}
 	}
 	if e := m.engine; e != nil && now.Sub(e.Seen) < freshFor {
 		c.SetpointF = f64(e.E.SetPointF)
@@ -353,10 +501,77 @@ func (m *Manager) currentLocked(now time.Time) Current {
 			}
 		}
 	}
-	if c.PitF == nil && lp != nil {
-		c.PitF, c.PitSource = f64(lp.P.AmbientF), "probe_ambient"
+	// No Engine reading: a Giant Grill Gauge measures the pit directly, so it
+	// beats the probes' ambient sensors (which sit close to the meat).
+	if c.PitF == nil {
+		if gs := m.liveGaugesLocked(now); len(gs) > 0 {
+			sum := 0.0
+			for _, lg := range gs {
+				sum += lg.G.TempF
+			}
+			c.PitF, c.PitSource = f64(sum/float64(len(gs))), "gauge"
+		}
+	}
+	if c.PitF == nil && len(ps) > 0 {
+		c.PitF, c.PitSource = f64(meanAmbient(ps)), "probe_ambient"
 	}
 	return c
+}
+
+// probeDetailsLocked describes every probe heard recently, by probe ID.
+func (m *Manager) probeDetailsLocked(now time.Time) []ProbeDetail {
+	out := []ProbeDetail{}
+	want := cookSerials(m.active)
+	driving := m.drivingProbeLocked(now)
+	for serial, lp := range m.probes {
+		if now.Sub(lp.Seen) >= freshFor {
+			continue
+		}
+		d := ProbeDetail{
+			Serial: serial, ProbeID: lp.P.ProbeID, TempsF: lp.P.TempsF, Since: lp.StatsSince,
+			CoreSensor: lp.P.CoreSensor, SurfaceSensor: lp.P.SurfaceSensor, AmbientSensor: lp.P.AmbientSensor,
+			NotInserted: notInserted(lp), Driving: lp == driving, BatteryLow: lp.P.BatteryLow,
+			InCook: m.active != nil && (len(want) == 0 || slices.Contains(want, serial)),
+		}
+		for i, s := range lp.Stats {
+			if s.N > 0 {
+				d.MinF[i], d.MaxF[i], d.MeanF[i] = s.Min, s.Max, s.Sum/float64(s.N)
+			} else {
+				d.MinF[i], d.MaxF[i], d.MeanF[i] = lp.P.TempsF[i], lp.P.TempsF[i], lp.P.TempsF[i]
+			}
+		}
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ProbeID != out[j].ProbeID {
+			return out[i].ProbeID < out[j].ProbeID
+		}
+		return out[i].Serial < out[j].Serial
+	})
+	return out
+}
+
+// liveGaugesLocked returns the Gauges heard recently whose sensor is plugged
+// in and not overheating, in serial order.
+func (m *Manager) liveGaugesLocked(now time.Time) []*liveGauge {
+	var out []*liveGauge
+	for _, lg := range m.gauges {
+		if now.Sub(lg.Seen) < freshFor && lg.G.SensorPresent && !lg.G.Overheating {
+			out = append(out, lg)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].G.Serial < out[j].G.Serial })
+	return out
+}
+
+// meanAmbient averages the probes' ambient (handle-end) sensors, which all
+// sit in the same pit.
+func meanAmbient(ps []*liveProbe) float64 {
+	sum := 0.0
+	for _, lp := range ps {
+		sum += lp.P.AmbientF
+	}
+	return sum / float64(len(ps))
 }
 
 func (m *Manager) pointLocked(now time.Time) (store.Reading, bool) {
@@ -365,8 +580,17 @@ func (m *Manager) pointLocked(now time.Time) (store.Reading, bool) {
 		return store.Reading{}, false
 	}
 	r := store.Reading{T: now, PitF: c.PitF, CoreF: c.MeatF, SurfaceF: c.SurfaceF, SetpointF: c.SetpointF, FanPct: c.FanPct, LidOpen: c.LidOpen}
-	if lp := m.selectedProbeLocked(now); lp != nil {
-		r.AmbientF = f64(lp.P.AmbientF)
+	ps := m.inUseLocked(now)
+	if len(ps) > 0 {
+		r.AmbientF = f64(meanAmbient(ps))
+	}
+	// Per-probe temps whenever the cook has several probes, even if only one
+	// is reporting right now, so each probe's chart line stays its own.
+	if len(ps) > 1 || len(cookSerials(m.active)) > 1 {
+		r.Probes = make(map[string]float64, len(ps))
+		for _, lp := range ps {
+			r.Probes[lp.P.Serial] = lp.P.CoreF
+		}
 	}
 	return r, true
 }
@@ -398,7 +622,8 @@ func (m *Manager) maybeEstimateLocked(now time.Time) {
 	if cur.SetpointF != nil {
 		in.PitSetpointF = *cur.SetpointF
 	}
-	if lp := m.selectedProbeLocked(now); lp != nil && lp.P.Prediction != nil {
+	// The Combustion prediction of the probe that drives the estimate.
+	if lp := m.drivingProbeLocked(now); lp != nil && lp.P.Prediction != nil {
 		pr := lp.P.Prediction
 		in.Device = &estimator.DevicePrediction{
 			Seconds: pr.Seconds, SetPointF: pr.SetPointF, Predicting: pr.State == "predicting",
@@ -434,6 +659,15 @@ func (m *Manager) maybeEstimateLocked(now time.Time) {
 // ---------------------------------------------------------------------------
 // State and events
 
+// ProbeOption is a probe the start form can offer.
+type ProbeOption struct {
+	Serial      string  `json:"serial"`
+	ProbeID     int     `json:"probe_id"`
+	CoreF       float64 `json:"core_f"`
+	Fresh       bool    `json:"fresh"`        // heard in the last minute
+	NotInserted bool    `json:"not_inserted"` // per its own status, if known
+}
+
 // ProbeView is a probe as shown on the dashboard.
 type ProbeView struct {
 	telemetry.Probe
@@ -441,6 +675,31 @@ type ProbeView struct {
 }
 
 // EngineView is the Engine as shown on the dashboard.
+// ProbeDetail is everything a probe reports, for the expanded Meat tile:
+// all eight sensors with their low, high and average since Since.
+type ProbeDetail struct {
+	Serial        string     `json:"serial"`
+	ProbeID       int        `json:"probe_id"`
+	TempsF        [8]float64 `json:"temps_f"`
+	MinF          [8]float64 `json:"min_f"`
+	MaxF          [8]float64 `json:"max_f"`
+	MeanF         [8]float64 `json:"mean_f"`
+	Since         time.Time  `json:"since"`
+	CoreSensor    int        `json:"core_sensor"`
+	SurfaceSensor int        `json:"surface_sensor"`
+	AmbientSensor int        `json:"ambient_sensor"`
+	NotInserted   bool       `json:"not_inserted"`
+	InCook        bool       `json:"in_cook"`
+	Driving       bool       `json:"driving"`
+	BatteryLow    bool       `json:"battery_low"`
+}
+
+// GaugeView is a Gauge heard in the last few minutes.
+type GaugeView struct {
+	telemetry.Gauge
+	Fresh bool `json:"fresh"`
+}
+
 type EngineView struct {
 	telemetry.Engine
 	SeenAgoS    float64  `json:"seen_ago_s"`
@@ -455,8 +714,10 @@ type State struct {
 	LastReading *time.Time          `json:"last_reading,omitempty"`
 	Current     Current             `json:"current"`
 	Probe       *ProbeView          `json:"probe,omitempty"`
-	Probes      []string            `json:"probes"`
+	Probes      []ProbeOption       `json:"probes"`
 	Engine      *EngineView         `json:"engine,omitempty"`
+	Gauges      []GaugeView         `json:"gauges"`
+	Details     []ProbeDetail       `json:"probe_details"`
 	Cook        *store.Cook         `json:"cook,omitempty"`
 	ElapsedS    float64             `json:"elapsed_s"`
 	Estimate    *estimator.Estimate `json:"estimate,omitempty"`
@@ -469,21 +730,29 @@ func (m *Manager) State() State {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
-	s := State{Now: now, Source: m.cfg.SourceName, Current: m.currentLocked(now), Probes: []string{}, Spritzes: append([]time.Time{}, m.spritzes...)}
+	s := State{Now: now, Source: m.cfg.SourceName, Current: m.currentLocked(now), Probes: []ProbeOption{}, Spritzes: append([]time.Time{}, m.spritzes...)}
 	if !m.lastReading.IsZero() {
 		t := m.lastReading
 		s.LastReading = &t
 		s.Connected = now.Sub(t) < 30*time.Second
 	}
-	if lp := m.selectedProbeLocked(now); lp != nil {
+	if lp := m.drivingProbeLocked(now); lp != nil {
 		s.Probe = &ProbeView{Probe: lp.P, SeenAgoS: now.Sub(lp.Seen).Seconds()}
 	}
 	for serial, lp := range m.probes {
 		if now.Sub(lp.Seen) < 5*time.Minute {
-			s.Probes = append(s.Probes, serial)
+			s.Probes = append(s.Probes, ProbeOption{
+				Serial: serial, ProbeID: lp.P.ProbeID, CoreF: lp.P.CoreF,
+				Fresh: now.Sub(lp.Seen) < freshFor, NotInserted: notInserted(lp),
+			})
 		}
 	}
-	sort.Strings(s.Probes)
+	sort.Slice(s.Probes, func(i, j int) bool {
+		if s.Probes[i].ProbeID != s.Probes[j].ProbeID {
+			return s.Probes[i].ProbeID < s.Probes[j].ProbeID
+		}
+		return s.Probes[i].Serial < s.Probes[j].Serial
+	})
 	if e := m.engine; e != nil && now.Sub(e.Seen) < 5*time.Minute {
 		v := &EngineView{Engine: e.E, SeenAgoS: now.Sub(e.Seen).Seconds()}
 		if !e.FanSeen.IsZero() {
@@ -491,6 +760,14 @@ func (m *Manager) State() State {
 		}
 		s.Engine = v
 	}
+	s.Details = m.probeDetailsLocked(now)
+	s.Gauges = []GaugeView{}
+	for _, lg := range m.gauges {
+		if now.Sub(lg.Seen) < 5*time.Minute {
+			s.Gauges = append(s.Gauges, GaugeView{Gauge: lg.G, Fresh: now.Sub(lg.Seen) < freshFor})
+		}
+	}
+	sort.Slice(s.Gauges, func(i, j int) bool { return s.Gauges[i].Serial < s.Gauges[j].Serial })
 	if m.active != nil {
 		c := *m.active
 		s.Cook = &c
@@ -559,14 +836,20 @@ func (m *Manager) notify(force bool) {
 
 // StartRequest starts a cook.
 type StartRequest struct {
-	Name        string  `json:"name"`
-	Meat        string  `json:"meat"`
-	WeightLb    float64 `json:"weight_lb"`
-	TargetF     float64 `json:"target_f"`
-	PitF        float64 `json:"pit_f"`
-	ProbeSerial string  `json:"probe_serial"`
-	Notes       string  `json:"notes"`
+	Name     string  `json:"name"`
+	Meat     string  `json:"meat"`
+	WeightLb float64 `json:"weight_lb"`
+	TargetF  float64 `json:"target_f"`
+	PitF     float64 `json:"pit_f"`
+	// ProbeSerials are the probes in the meat (several = different spots in
+	// the same cut; the coldest drives the estimate). Empty: every probe
+	// heard at the start. ProbeSerial is the older single-probe form.
+	ProbeSerials []string `json:"probe_serials"`
+	ProbeSerial  string   `json:"probe_serial"`
+	Notes        string   `json:"notes"`
 }
+
+const maxProbes = 8 // a MeatNet network carries at most 8 probes
 
 func (r *StartRequest) normalise() (estimator.Preset, error) {
 	p, ok := estimator.Lookup(r.Meat)
@@ -588,6 +871,26 @@ func (r *StartRequest) normalise() (estimator.Preset, error) {
 	if r.PitF < 180 || r.PitF > 500 {
 		return p, invalid("pit temperature must be between 180F and 500F")
 	}
+	if r.ProbeSerial != "" {
+		r.ProbeSerials = append(r.ProbeSerials, r.ProbeSerial)
+	}
+	seen := map[string]bool{}
+	var serials []string
+	for _, s := range r.ProbeSerials {
+		s = strings.ToUpper(strings.TrimSpace(s))
+		if s == "" || seen[s] {
+			continue
+		}
+		if len(s) > 16 || strings.ContainsAny(s, ", ") {
+			return p, invalid("invalid probe serial %q", s)
+		}
+		seen[s] = true
+		serials = append(serials, s)
+	}
+	if len(serials) > maxProbes {
+		return p, invalid("at most %d probes", maxProbes)
+	}
+	r.ProbeSerials, r.ProbeSerial = serials, ""
 	r.Name = strings.TrimSpace(r.Name)
 	if utf8.RuneCountInString(r.Name) > maxNameLen {
 		return p, invalid("name must be at most %d characters", maxNameLen)
@@ -626,16 +929,18 @@ func (m *Manager) StartCook(ctx context.Context, r StartRequest) (*store.Cook, e
 		return nil, conflict("a cook is already in progress")
 	}
 	now := m.now()
-	if r.ProbeSerial == "" {
-		if lp := m.selectedProbeLocked(now); lp != nil {
-			r.ProbeSerial = lp.P.Serial
+	if len(r.ProbeSerials) == 0 {
+		// Every probe in the meat right now (usually just the one).
+		for _, lp := range m.inUseLocked(now) {
+			r.ProbeSerials = append(r.ProbeSerials, lp.P.Serial)
 		}
+		sort.Strings(r.ProbeSerials)
 	}
 	prm := m.paramsFor(r.Meat)
 	plan := estimator.Plan(estimator.Profile{Meat: r.Meat, WeightLb: r.WeightLb, TargetF: r.TargetF, PitF: r.PitF, StartedAt: now}, prm, 0, now)
 	c := &store.Cook{
 		Name: r.Name, Meat: r.Meat, WeightLb: r.WeightLb, TargetF: r.TargetF, PitF: r.PitF,
-		ProbeSerial: r.ProbeSerial, Source: m.cfg.SourceName, Notes: r.Notes, StartedAt: now,
+		ProbeSerial: strings.Join(r.ProbeSerials, ","), Source: m.cfg.SourceName, Notes: r.Notes, StartedAt: now,
 		InitialEstimateS: f64(plan.RemainingS),
 	}
 	if err := m.st.CreateCook(ctx, c); err != nil {
@@ -643,6 +948,9 @@ func (m *Manager) StartCook(ctx context.Context, r StartRequest) (*store.Cook, e
 		return nil, err
 	}
 	m.active = c
+	for _, lp := range m.probes {
+		lp.resetStats(now) // the detail view's low/high/average: this cook only
+	}
 	m.series = nil
 	m.spritzes = nil
 	m.lastPoint, m.lastEst, m.lastPred = time.Time{}, time.Time{}, time.Time{}

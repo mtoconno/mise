@@ -6,8 +6,13 @@
   --border: #e3e1db;
   --text-primary: #191919;
   --text-secondary: #666666;
+  --text-dim: #4a4a4a;
+  --text-strong: #000000;    /* the sensors a probe is using */       /* panel readings: between primary and secondary */
+  --border-strong: #d3d0c8;  /* probe boxes */
+  --card-border: #c9c5bb;    /* outline of every card and tile */
   --grid: #ebe9e4;
   --series-meat: #257de0;  /* slot 1 blue */
+  --series-meat-2: #0f4a96; /* blue step 650: a second probe in the same meat */
   --series-pit: #f47230;   /* slot 2 orange */
   --series-fan: #00b894;   /* slot 3 aqua */
   --accent: #c2410c;
@@ -29,8 +34,13 @@
     --border: #2e2e2e;
     --text-primary: #efefef;
     --text-secondary: #9c9c9c;
+    --text-dim: #c4c4c4;
+    --text-strong: #ffffff;
+    --border-strong: #3c3c3c;
+    --card-border: #4a4a4a;
     --grid: #262626;
     --series-meat: #338ced;
+    --series-meat-2: #84b9f3; /* blue step 250 */
     --series-pit: #e76624;
     --series-fan: #00a888;
     --accent: #f08a4b;
@@ -72,7 +82,7 @@ h3.sub-title { font-size: 13px; font-weight: 600; color: var(--text-secondary); 
 .banner { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--border); }
 
 .tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.5fr); gap: 16px; }
-.tile, .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+.tile, .card { background: var(--surface-1); border: 1px solid var(--card-border); border-radius: 12px; padding: 16px; }
 .tile-label { font-size: 13px; font-weight: 600; color: var(--text-secondary); margin: 0 0 6px; display: flex; align-items: center; gap: 8px; }
 .tile-value { font-size: 44px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.05; font-variant-numeric: tabular-nums; }
 .tile-value .unit { font-size: 18px; font-weight: 500; color: var(--text-secondary); margin-left: 2px; }
@@ -92,7 +102,7 @@ h3.sub-title { font-size: 13px; font-weight: 600; color: var(--text-secondary); 
 .grid { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; align-items: start; }
 .side { display: grid; gap: 16px; }
 .card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
-.legend { display: flex; gap: 14px; font-size: 13px; color: var(--text-secondary); }
+.legend { display: flex; gap: 14px; font-size: 13px; color: var(--text-strong); }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .lk { display: inline-block; width: 16px; height: 0; border-top: 2px solid; }
 .lk-meat { border-color: var(--series-meat); }
@@ -144,6 +154,7 @@ label { display: grid; gap: 4px; font-size: 13px; color: var(--text-secondary); 
 input, select { font: inherit; font-size: 14px; color: var(--text-primary); background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; width: 100%; }
 input:focus, select:focus, .btn:focus-visible { outline: 2px solid var(--series-meat); outline-offset: 1px; }
 .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.row3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .btn { font: inherit; font-size: 14px; font-weight: 600; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--btn-border); background: var(--btn-bg); color: var(--text-primary); box-shadow: var(--btn-shadow); cursor: pointer; }
 .btn:hover:not(:disabled) { background: var(--btn-bg-hover); border-color: var(--text-secondary); }
 .btn:active:not(:disabled) { transform: translateY(1px); box-shadow: none; }
@@ -188,8 +199,8 @@ input:focus, select:focus, .btn:focus-visible { outline: 2px solid var(--series-
 .head-right { display: flex; align-items: center; gap: 16px; }
 .btn-small { font-size: 13px; padding: 5px 10px; display: inline-flex; align-items: center; gap: 6px; }
 .ico { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.ico-collapse, .chart-card.expanded .ico-expand { display: none; }
-.chart-card.expanded .ico-collapse { display: inline; }
+.ico-collapse, .chart-card.expanded .ico-expand, .tile.is-open .ico-expand { display: none; }
+.chart-card.expanded .ico-collapse, .tile.is-open .ico-collapse { display: inline; }
 .chart-card.expanded { position: fixed; inset: 0; z-index: 50; margin: 0; border-radius: 0; border: 0; display: flex; flex-direction: column; overflow: auto; background: var(--surface-1); padding: 20px 24px; }
 .chart-card:fullscreen { background: var(--surface-1); }
 .chart-card.expanded .chart:not(.chart-small) { flex: 1 1 auto; height: auto; min-height: 280px; }
@@ -197,4 +208,79 @@ input:focus, select:focus, .btn:focus-visible { outline: 2px solid var(--series-
 body.chart-open { overflow: hidden; }
 @media (max-width: 560px) {
   .chart-card.expanded { padding: 12px; }
+}
+
+/* Second probe in the same meat: same hue, another step, always end-labelled. */
+.chart .line-meat2 { stroke: var(--series-meat-2); }
+.chart .dot-meat2 { fill: var(--series-meat-2); stroke: var(--surface-1); stroke-width: 2; }
+.lk-meat2 { border-color: var(--series-meat-2); }
+
+/* Probe rows in the Meat tile. */
+.probe-rows { display: grid; gap: 4px; margin-top: 8px; }
+.probe-rows:empty { display: none; }
+.probe-row { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-secondary); font-variant-numeric: tabular-nums; min-height: 20px; }
+.probe-row .probe-name { min-width: 18px; }
+.probe-row .probe-temp { color: var(--text-primary); font-weight: 600; min-width: 34px; }
+.probe-row.is-driving .probe-name { color: var(--text-primary); }
+.probe-row .probe-t { color: var(--text-primary); font-weight: 600; min-width: 18px; }
+.probe-glyph { flex: none; overflow: visible; }
+.probe-glyph .probe-body { fill: var(--surface-2); stroke: var(--btn-border); stroke-width: 1; }
+.probe-glyph .probe-handle { fill: var(--btn-border); opacity: .55; }
+.probe-glyph .probe-sensor { fill: var(--text-secondary); opacity: .7; }
+.probe-glyph .probe-core { stroke: var(--surface-1); stroke-width: 1.5; }
+.probe-glyph .probe-core.c1 { fill: var(--series-meat); }
+.probe-glyph .probe-core.c2 { fill: var(--series-meat-2); }
+.probe-badge { font-size: 11px; font-weight: 600; line-height: 1; padding: 3px 7px; border-radius: 999px; color: var(--text-primary); border: 1px solid var(--series-meat); background: color-mix(in srgb, var(--series-meat) 12%, transparent); white-space: nowrap; }
+.probe-badge.muted-badge { border-color: var(--btn-border); background: var(--surface-2); color: var(--text-secondary); }
+
+.vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* Expand button in the Meat tile's corner. */
+.tile-label .icon-btn { margin-left: auto; }
+.icon-btn { display: inline-grid; place-items: center; width: 28px; height: 28px; margin: -6px -6px -6px 0; padding: 0; border-radius: 8px; border: 1px solid var(--btn-border); background: var(--btn-bg); color: var(--text-primary); box-shadow: var(--btn-shadow); cursor: pointer; }
+.icon-btn:hover { background: var(--btn-bg-hover); }
+.icon-btn:focus-visible { outline: 2px solid var(--series-meat); outline-offset: 2px; }
+.tile.is-open { border-color: var(--series-meat); }
+
+/* Probe sensors panel: drops down from the Meat tile (same blue outline,
+   a notch pointing at it), with each probe in its own inset box. */
+.probe-detail { position: relative; margin-top: 14px; padding: 0; border: 1.5px solid var(--series-meat); overflow: visible; }
+.probe-detail::before, .probe-detail::after { content: ""; position: absolute; left: var(--notch-x, 50%); width: 0; height: 0; border: 9px solid transparent; transform: translateX(-50%); }
+.probe-detail::before { top: -19px; border-bottom: 10px solid var(--series-meat); }
+.probe-detail::after { top: -16px; border-bottom: 10px solid color-mix(in srgb, var(--series-meat) 9%, var(--surface-1)); }
+.pd-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 14px 10px 16px; border-bottom: 1px solid color-mix(in srgb, var(--series-meat) 35%, var(--border)); background: color-mix(in srgb, var(--series-meat) 9%, var(--surface-1)); border-radius: 11px 11px 0 0; }
+.pd-bar h2 { margin: 0; font-size: 15px; font-weight: 650; display: flex; align-items: center; gap: 8px; }
+.pd-since { font-size: 13px; color: var(--text-dim); margin-left: auto; }
+.pd-bar .icon-btn { margin: 0; }
+.pd-body { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 560px), 1fr)); gap: 16px; padding: 16px; }
+.pd-probe { border: 1px solid var(--border-strong); border-radius: 10px; background: var(--page); overflow: hidden; }
+.pd-probe .pd-head { margin: 0; padding: 10px 12px; border-bottom: 1px solid var(--border-strong); background: var(--surface-2); }
+.pd-probe .pd-grid { row-gap: 0; }
+.pd-probe .pd-cell { padding: 10px 12px 12px; }
+.pd-probe .pd-cell:nth-child(4n + 1) { padding-left: 12px; }
+.pd-probe .pd-cell, .pd-probe .pd-cell:nth-child(n) { border: 0; }
+.pd-head .muted { color: var(--text-dim); }
+.pd-head { display: flex; align-items: center; gap: 10px; font-size: 14px; margin-bottom: 8px; }
+.pd-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: 14px; }
+.pd-cell { padding: 2px 12px; border-left: 1px solid var(--border); min-width: 0; }
+.pd-cell:nth-child(4n + 1) { border-left: 0; padding-left: 0; }
+.pd-top { display: flex; align-items: center; gap: 8px; min-height: 24px; }
+.pd-t { font-size: 12px; font-weight: 650; padding: 3px 8px; border-radius: 999px; background: var(--surface-2); color: var(--text-dim); border: 1px solid transparent; }
+.pd-role { font-size: 13px; font-weight: 600; color: var(--text-dim); }
+.role-core .pd-t { color: var(--text-primary); border-color: var(--series-meat); background: color-mix(in srgb, var(--series-meat) 16%, transparent); }
+.role-surface .pd-t { color: var(--text-primary); border-color: var(--text-dim); }
+.role-ambient .pd-t { color: var(--text-primary); border-color: var(--series-pit); background: color-mix(in srgb, var(--series-pit) 16%, transparent); }
+.pd-main { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; margin-top: 6px; }
+.pd-val { font-size: 34px; font-weight: 500; line-height: 1; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; color: var(--text-dim); }
+.pd-val sup { font-size: 15px; font-weight: 500; vertical-align: top; position: relative; top: 2px; margin-left: 1px; }
+.role-core .pd-val, .role-surface .pd-val, .role-ambient .pd-val { color: var(--text-strong); font-weight: 650; }
+.role-core .pd-role, .role-surface .pd-role, .role-ambient .pd-role, .role-core .pd-t, .role-surface .pd-t, .role-ambient .pd-t { color: var(--text-strong); }
+.pd-stats { display: grid; grid-template-columns: auto auto; column-gap: 5px; row-gap: 1px; margin: 0; font-size: 12px; line-height: 1.3; font-variant-numeric: tabular-nums; color: var(--text-dim); }
+.pd-stats dt { font-size: 10px; text-align: center; align-self: center; }
+.pd-stats dd { margin: 0; text-align: right; }
+.pd-empty { margin: 4px 0; }
+@media (max-width: 700px) {
+  .pd-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pd-cell:nth-child(4n + 1) { border-left: 1px solid var(--border); }
+  .pd-cell:nth-child(2n + 1) { border-left: 0; }
 }

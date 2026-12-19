@@ -21,10 +21,13 @@ func TestUnitConversions(t *testing.T) {
 }
 
 func TestFromProbe(t *testing.T) {
-	p := &combustion.ProbeData{Serial: 0x10018DD2, Mode: combustion.ModeNormal, ProbeID: 2, CoreC: 50, SurfaceC: 70, AmbientC: 120}
+	p := &combustion.ProbeData{Serial: 0x10018DD2, Mode: combustion.ModeNormal, ProbeID: 2, CoreC: 50, SurfaceC: 70, AmbientC: 120, CoreIdx: 1, SurfaceIdx: 4, AmbientIdx: 7}
 	p.TempsC[0] = 50
 	p.Prediction = &combustion.Prediction{State: combustion.PredPredicting, SetPointC: 95, Seconds: 3600, EstCoreC: 51}
 	out := FromProbe(p)
+	if out.CoreSensor != 2 || out.SurfaceSensor != 5 || out.AmbientSensor != 8 {
+		t.Errorf("sensors should be 1-based T numbers: %+v", out)
+	}
 	if out.Serial != p.SerialString() || out.ProbeID != 2 || out.Mode != "normal" {
 		t.Errorf("identity: %+v", out)
 	}

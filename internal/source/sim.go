@@ -16,7 +16,8 @@ import (
 // heating and stall parameters that differ from the presets, so the
 // estimator has something real to discover.
 type Sim struct {
-	Speed float64 // 1 = real time
+	Speed  float64 // 1 = real time
+	Probes int     // probes in the meat: 1 (default) or 2 (a second, colder spot)
 
 	mu       sync.Mutex
 	start    time.Time
@@ -263,6 +264,7 @@ func (s *Sim) step(now time.Time) []telemetry.Reading {
 	probe := &telemetry.Probe{
 		Serial: "SIM00001", ProbeID: 1, Mode: "normal",
 		CoreF: core, SurfaceF: surface, AmbientF: ambientProbe,
+		CoreSensor: 1, SurfaceSensor: 5, AmbientSensor: 8,
 	}
 	for i := range probe.TempsF {
 		probe.TempsF[i] = core + (ambientProbe-core)*float64(i)/7
@@ -288,10 +290,30 @@ func (s *Sim) step(now time.Time) []telemetry.Reading {
 		DutyPct: math.Round(s.fan), CommandedPct: math.Round(s.fan),
 		ControllerState: "observe", BatteryV: 4.1,
 	}
-	return []telemetry.Reading{
+	out := []telemetry.Reading{
 		{Time: now, Probe: probe},
 		{Time: now, Engine: engine},
 	}
+	if s.Probes >= 2 {
+		// A second probe in a thicker spot: it trails the first by up to ~8F
+		// mid-cook and converges as the meat equalises near the end.
+		lag := 0.0
+		if s.cooking && s.targetF > 70 {
+			f := math.Max(0, math.Min(1, (s.coreF-70)/(s.targetF-70)))
+			lag = 8 * math.Sin(math.Pi*f)
+		}
+		c2 := core - lag + s.rng.NormFloat64()*0.05
+		p2 := &telemetry.Probe{
+			Serial: "SIM00002", ProbeID: 2, Mode: "normal",
+			CoreF: c2, SurfaceF: surface - lag/2, AmbientF: ambientProbe - 2,
+			CoreSensor: 2, SurfaceSensor: 5, AmbientSensor: 8,
+		}
+		for i := range p2.TempsF {
+			p2.TempsF[i] = c2 + (p2.AmbientF-c2)*float64(i)/7
+		}
+		out = append(out, telemetry.Reading{Time: now, Probe: p2})
+	}
+	return out
 }
 
 func (s *Sim) onset() float64 { return (s.meat.StallStartF + s.meat.StallEndF) / 2 }

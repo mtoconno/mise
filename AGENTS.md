@@ -31,7 +31,7 @@ Add `MISE_LEARN_FROM_SIM=true` when you want simulated cooks to train the model
 | Path | Responsibility |
 |---|---|
 | `cmd/mise/main.go` | Entry point, env config, subcommands `serve` (default), `bridge` (BLE on one machine → POST to a server elsewhere), `health` |
-| `internal/combustion/` | Pure decoders for the Combustion BLE protocol: probe adverts, MeatNet node UART framing (CA FE sync, CRC-16-CCITT), Probe Status 0x45, Engine Status 0x70. No I/O. Has tests. |
+| `internal/combustion/` | Pure decoders for the Combustion BLE protocol: probe adverts, MeatNet node UART framing (CA FE sync, CRC-16-CCITT), Probe Status 0x45, Engine Status 0x70, Gauge adverts and Gauge Status 0x60. No I/O. Has tests. |
 | `internal/telemetry/` | `Reading`, the device-neutral sample in °F that everything downstream uses |
 | `internal/source/` | Where readings come from. `ble.go` (tinygo bluetooth: scan adverts, connect to a node, subscribe to UART), `sim.go` (a physical simulator with PI fan control, stall, lid opens and spritzes), `source.go` (interfaces) |
 | `internal/store/` | SQLite via `modernc.org/sqlite` (pure Go). Migrations embedded from `migrations/NNN_*.sql` and applied in order. Tables: cooks, readings, predictions, model_params, cook_events, animal_factors |
@@ -68,6 +68,18 @@ Data flow: `source` → `telemetry.Reading` → `cook.Manager.Ingest` → store 
   bounds silently. If you must widen a bound, say so in your summary.
 
 Units: temps are °F everywhere above `combustion/` (which decodes °C).
+
+Multiple probes: a cook's `probe_serial` is a comma-separated list (empty =
+any probe). `cook.Manager.inUseLocked` returns the cook's fresh, inserted
+probes, coldest first; the coldest drives the estimate and the stored
+`core_f`. Each reading keeps per-probe temps in `probes_json` when the cook
+has more than one probe. A probe that reports being in meat mid-cook joins
+the cook (`joinCookLocked`). Per-sensor low/high/average for the sensor
+panel live in `liveProbe.Stats`, reset at cook start (`State.Details`). Pit priority (`currentLocked`): Engine control temp, then the mean of live
+Gauges (`liveGaugesLocked`: fresh, sensor present, not overheating), then the
+mean probe ambient. Gauges are decoded in `combustion/gauge.go`. Keep the
+single-probe UI unchanged: the multi-probe parts render only when
+`current.probes` or a reading's `probes` has more than one entry.
 Durations in `Params` and `Estimate` are minutes unless the field name ends in
 `S` (seconds).
 

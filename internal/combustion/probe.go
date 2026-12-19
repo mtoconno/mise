@@ -1,6 +1,7 @@
 package combustion
 
 import (
+	"errors"
 	"fmt"
 )
 
@@ -133,6 +134,11 @@ func ParseProbeAdvert(data []byte) (*ProbeData, error) {
 		return nil, fmt.Errorf("not a probe advert: product type %d", pt)
 	}
 	p := &ProbeData{Serial: u32(data[1:5])}
+	if p.Serial == 0 {
+		// Seen in the field from a MeatNet node: an empty slot with all-zero
+		// data, which decodes to -20C. Never a real probe.
+		return nil, errors.New("probe advert with serial 0")
+	}
 	p.TempsC = decodeRawTemps(data[5:18])
 	p.applyModeID(data[18])
 	p.applyBatteryVirtual(data[19])
@@ -152,6 +158,9 @@ func ParseNodeProbeStatus(payload []byte) (*ProbeData, error) {
 		return nil, fmt.Errorf("probe status too short: %d bytes", len(payload))
 	}
 	p := &ProbeData{Serial: u32(payload[0:4])}
+	if p.Serial == 0 {
+		return nil, errors.New("probe status with serial 0")
+	}
 	// payload[4:12] is the log range.
 	p.TempsC = decodeRawTemps(payload[12:25])
 	p.applyModeID(payload[25])

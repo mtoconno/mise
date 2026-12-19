@@ -66,6 +66,7 @@ The bridge queues readings while the server is unreachable or erroring, and retr
 | `MISE_SOURCE` | `ble` (`none` in Docker) | `ble`, `sim`, or `none` (bridge/ingest only) |
 | `MISE_BLE_CONNECT` | `true` | Connect to an Engine/MeatNet node for fan speed and the probe's own prediction. With `false`, only temperatures are read, from advertisements |
 | `MISE_SIM_SPEED` | `60` | Simulator speed-up |
+| `MISE_SIM_PROBES` | `1` | Simulated probes in the meat (2 to try the two-probe view) |
 | `MISE_LEARN_FROM_SIM` | `false` | Let simulated cooks train the model |
 | `MISE_INGEST_TOKEN` | (unset) | Enables `POST /api/ingest` for bridges |
 | `MISE_PASSWORD` | (unset) | Enables HTTP basic auth on the dashboard (any username) |
@@ -78,7 +79,12 @@ There is no cloud API: Combustion devices speak Bluetooth LE ([spec](https://git
 
 - **Temperatures** are decoded from advertisements, which every probe broadcasts and MeatNet nodes repeat. That needs no connection.
 - **Fan speed** exists only in the Engine's *Engine Status* (0x70) message, so mise connects to the Engine (or any MeatNet node) and listens on its UART service. The same connection delivers *Probe Status* (0x45), which includes the probe's own time-to-done prediction.
-- **Pit temperature** is the Engine's control temperature when available. Otherwise it is the probe's virtual ambient sensor.
+- **Pit temperature** comes from the first of these that is available:
+  1. the Engine's control temperature;
+  2. a **Giant Grill Gauge**, from its own advertisement or the Gauge Status (0x60) message a node relays (several Gauges are averaged; one whose sensor is unplugged or overheating is skipped, and the Pit tile says why);
+  3. the average of the probes' virtual ambient sensors. These sit near the meat, where evaporation cools the air, so they read lower than the pit; a Gauge is the better source.
+- **One probe or several.** One probe is the default. If more than one probe is in the meat (for example, both ends of a brisket), the cook uses every probe that reports being in the meat when it starts, and a probe pushed in later joins it. The cook follows the **coldest** one: the estimate, the Meat tile's big number and the done check all use it. The tile lists each probe with the sensor it reads as its core (T1–T6 from the tip; the probe picks the coldest point along its length), and the chart draws a line per probe. Probes that report "not inserted" are set aside while another probe is in the meat; if none is, the tile still shows the ones it can hear.
+- **Probe sensors.** The expand button in the Meat tile's corner opens a panel with all eight sensors of each probe (T1 at the tip to T8 at the handle): the live reading and the low, high and average since the cook started, with the core, surface and ambient sensors marked. Add `#sensors` to the URL to open it directly.
 
 Nodes accept up to 4 connections and probes 3, so mise can run alongside the Combustion phone app.
 

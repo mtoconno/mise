@@ -304,20 +304,31 @@ type Reading struct {
 	SetpointF *float64  `json:"setpoint_f"`
 	FanPct    *float64  `json:"fan_pct"`
 	LidOpen   bool      `json:"lid_open"`
+	// Probes holds each probe's core temperature when the cook uses more
+	// than one probe in the meat (serial -> F); CoreF is then the coldest.
+	Probes map[string]float64 `json:"probes,omitempty"`
 }
 
 // AddReading stores a data point.
 func (s *Store) AddReading(ctx context.Context, cookID int64, r Reading) error {
+	var probes any // NULL unless several probes
+	if len(r.Probes) > 0 {
+		b, err := json.Marshal(r.Probes)
+		if err != nil {
+			return err
+		}
+		probes = string(b)
+	}
 	_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO readings
-		(cook_id, ts, pit_f, core_f, surface_f, ambient_f, setpoint_f, fan_pct, lid_open)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		cookID, ms(r.T), r.PitF, r.CoreF, r.SurfaceF, r.AmbientF, r.SetpointF, r.FanPct, r.LidOpen)
+		(cook_id, ts, pit_f, core_f, surface_f, ambient_f, setpoint_f, fan_pct, lid_open, probes_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		cookID, ms(r.T), r.PitF, r.CoreF, r.SurfaceF, r.AmbientF, r.SetpointF, r.FanPct, r.LidOpen, probes)
 	return err
 }
 
 // Readings returns all data points of a cook in time order.
 func (s *Store) Readings(ctx context.Context, cookID int64) ([]Reading, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT ts, pit_f, core_f, surface_f, ambient_f, setpoint_f, fan_pct, lid_open
+	rows, err := s.db.QueryContext(ctx, `SELECT ts, pit_f, core_f, surface_f, ambient_f, setpoint_f, fan_pct, lid_open, probes_json
 		FROM readings WHERE cook_id = ? ORDER BY ts`, cookID)
 	if err != nil {
 		return nil, err
@@ -328,8 +339,14 @@ func (s *Store) Readings(ctx context.Context, cookID int64) ([]Reading, error) {
 		var r Reading
 		var ts int64
 		var pit, core, surf, amb, sp, fan sql.NullFloat64
-		if err := rows.Scan(&ts, &pit, &core, &surf, &amb, &sp, &fan, &r.LidOpen); err != nil {
+		var probes sql.NullString
+		if err := rows.Scan(&ts, &pit, &core, &surf, &amb, &sp, &fan, &r.LidOpen, &probes); err != nil {
 			return nil, err
+		}
+		if probes.Valid && probes.String != "" {
+			if err := json.Unmarshal([]byte(probes.String), &r.Probes); err != nil {
+				return nil, fmt.Errorf("reading %d probes: %w", ts, err)
+			}
 		}
 		r.T = fromMS(ts)
 		r.PitF, r.CoreF, r.SurfaceF, r.AmbientF = nullFloat(pit), nullFloat(core), nullFloat(surf), nullFloat(amb)

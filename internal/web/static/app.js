@@ -5,6 +5,7 @@
 
 const ui = {
   unit: localStorage.getItem("mise.unit") || "F",
+  probeDetail: localStorage.getItem("mise.probeDetail") === "1",
   state: null,
   series: [],      // live series
   meats: [],
@@ -97,7 +98,19 @@ function renderTiles() {
   $("pit-val").textContent = fmtTemp(c.pit_f);
   const pitBits = [];
   if (c.setpoint_f != null) pitBits.push(`Set ${fmtTemp(c.setpoint_f)}${deg()}`);
+  const gauges = (s.gauges || []).filter((g) => g.fresh);
+  const gaugeName = (g) => (gauges.length > 1 && g.gauge_id ? `Gauge ${g.gauge_id}` : "Gauge");
+  if (c.pit_source === "gauge") {
+    const live = gauges.filter((g) => g.sensor_present && !g.overheating);
+    pitBits.push(live.length > 1 ? `from ${live.length} Gauges (average)` : "from Gauge");
+  }
   if (c.pit_source === "probe_ambient") pitBits.push("from probe ambient");
+  // A Gauge that can't give the pit says why, since it's the better source.
+  for (const g of gauges) {
+    if (!g.sensor_present) pitBits.push(`⚠ ${gaugeName(g)} sensor unplugged`);
+    else if (g.overheating) pitBits.push(`⚠ ${gaugeName(g)} sensor overheating`);
+    if (g.battery_low) pitBits.push(`⚠ ${gaugeName(g)} battery low`);
+  }
   if (c.lid_open) pitBits.push("⚠ Lid open");
   $("pit-sub").textContent = pitBits.join(" · ") || (c.pit_f == null ? "Waiting for data" : "");
 
@@ -108,7 +121,10 @@ function renderTiles() {
   if (cook) meatBits.push(`Target ${fmtTemp(cook.target_f)}${deg()}`);
   if (c.surface_f != null) meatBits.push(`Surface ${fmtTemp(c.surface_f)}${deg()}`);
   if (s.probe && s.probe.battery_low) meatBits.push("⚠ Probe battery low");
-  $("meat-sub").textContent = meatBits.join(" · ") || (c.meat_f == null ? "No probe yet" : `Probe ${c.probe_serial}`);
+  rememberProbeIds(s.probes);
+  renderMeatProbes(c);
+  renderProbeDetail(s);
+  $("meat-sub").textContent = meatBits.join(" · ") || (c.meat_f == null ? "No probe yet" : "");
   $("meat-bar").style.width = `${Math.round((s.estimate ? s.estimate.progress : 0) * 100)}%`;
 
   // Fan.
@@ -156,15 +172,6 @@ function renderSide() {
   $("cook-card").hidden = !cook || !!ui.past;
   $("model-card").hidden = !cook || !s.estimate || !!ui.past;
 
-  // Probe choices.
-  const sel = $("f-probe");
-  const want = ["", ...s.probes];
-  const have = [...sel.options].map((o) => o.value);
-  if (want.join() !== have.join()) {
-    const cur = sel.value;
-    sel.replaceChildren(...want.map((v) => el("option", { value: v }, v === "" ? "Auto" : v)));
-    sel.value = want.includes(cur) ? cur : "";
-  }
 
   if (!cook) return;
   const f = $("cook-facts");
@@ -177,7 +184,10 @@ function renderSide() {
   if (cook.wrapped_at) fact(f, "Wrapped", fmtClock(cook.wrapped_at));
   const sp = s.spritzes || [];
   if (sp.length) fact(f, "Spritzes", `${sp.length} · last ${fmtClock(sp[sp.length - 1])}`);
-  if (cook.probe_serial) fact(f, "Probe", cook.probe_serial);
+  if (cook.probe_serial) {
+    const sns = cook.probe_serial.split(",");
+    fact(f, sns.length > 1 ? "Probes" : "Probe", sns.map(probeLabel).join(", "));
+  }
   $("btn-wrap").disabled = !!cook.wrapped_at;
   $("btn-wrap").textContent = cook.wrapped_at ? "Wrapped" : "Mark wrapped";
   $("finish-hint").textContent = cook.target_reached_at
@@ -231,6 +241,28 @@ function timeTicks(t0, t1, width) {
 
 const charts = {}; // id -> {xScale, yScale, pts, pad, w, h}
 
+// "Probe 2" from the probe's own ID, remembered after the probe goes quiet;
+// else the serial's tail.
+const probeIds = JSON.parse(localStorage.getItem("mise.probeIds") || "{}");
+function rememberProbeIds(probes) {
+  let changed = false;
+  for (const p of probes || []) {
+    if (p.probe_id && probeIds[p.serial] !== p.probe_id) { probeIds[p.serial] = p.probe_id; changed = true; }
+  }
+  if (changed) localStorage.setItem("mise.probeIds", JSON.stringify(probeIds));
+}
+function probeLabel(serial) {
+  return probeIds[serial] ? `Probe ${probeIds[serial]}` : `Probe …${serial.slice(-4)}`;
+}
+
+// Serials of every probe that appears in a series' per-probe temperatures
+// (empty for single-probe cooks), in a stable order.
+function probeSerialsIn(pts) {
+  const set = new Set();
+  for (const p of pts) if (p.probes) for (const k of Object.keys(p.probes)) set.add(k);
+  return [...set].sort((a, b) => probeLabel(a).localeCompare(probeLabel(b), undefined, { numeric: true }));
+}
+
 function linePath(pts, xs, ys, key) {
   let d = "", pen = false, prevT = null;
   for (const p of pts) {
@@ -277,8 +309,22 @@ function drawTempChart() {
   }
   t1 = Math.max(t1, t0 + 10 * 60e3);
 
+  // With several probes in the meat, draw one line per probe instead of the
+  // single (coldest) meat line.
+  const serials = probeSerialsIn(pts);
+  const multi = serials.length > 1;
+  const meatKeys = multi ? serials.map((sn) => "probe:" + sn) : ["core_f"];
+  if (multi) {
+    for (const p of pts) {
+      for (const sn of serials) p["probe:" + sn] = p.probes ? (p.probes[sn] ?? null) : null;
+      // Readings saved without per-probe temps (from older versions) still
+      // draw, as the plain meat line.
+      p["meat:plain"] = p.probes ? null : p.core_f;
+    }
+    if (pts.some((p) => p["meat:plain"] != null)) meatKeys.push("meat:plain");
+  }
   const vals = [];
-  for (const p of pts) for (const k of ["core_f", "pit_f", "setpoint_f"]) if (p[k] != null) vals.push(toUnit(p[k]));
+  for (const p of pts) for (const k of [...meatKeys, "pit_f", "setpoint_f"]) if (p[k] != null) vals.push(toUnit(p[k]));
   if (cook) vals.push(toUnit(cook.target_f));
   if (!vals.length || W <= pad.l + pad.r || H <= pad.t + pad.b) {
     // No temperatures yet, or the chart is hidden / too small to draw.
@@ -335,7 +381,7 @@ function drawTempChart() {
   }
   root.append(svg("path", { d: linePath(pts, xs, ys, "setpoint_f"), class: "line line-set" }));
   root.append(svg("path", { d: linePath(pts, xs, ys, "pit_f"), class: "line line-pit" }));
-  root.append(svg("path", { d: linePath(pts, xs, ys, "core_f"), class: "line line-meat" }));
+  meatKeys.forEach((k, i) => root.append(svg("path", { d: linePath(pts, xs, ys, k), class: "line " + (i === 0 || k === "meat:plain" ? "line-meat" : "line-meat2") })));
 
   // Spritz markers: an open dot on the meat line with a faint stem down.
   const spritzes = (ui.past ? ui.past.spritzes : ui.state && ui.state.spritzes) || [];
@@ -356,7 +402,9 @@ function drawTempChart() {
   // Direct end labels (nudged apart if they collide).
   const last = pts[pts.length - 1];
   const labels = [];
-  if (last.core_f != null) labels.push({ y: ys(last.core_f), text: `${fmtTemp(last.core_f)}° meat` });
+  if (multi && last.probes) {
+    serials.forEach((sn) => { const v = last["probe:" + sn]; if (v != null) labels.push({ y: ys(v), text: `${fmtTemp(v)}° ${probeLabel(sn).toLowerCase()}` }); });
+  } else if (last.core_f != null) labels.push({ y: ys(last.core_f), text: `${fmtTemp(last.core_f)}° meat` });
   if (last.pit_f != null) labels.push({ y: ys(last.pit_f), text: `${fmtTemp(last.pit_f)}° pit` });
   labels.sort((a, b) => a.y - b.y);
   for (let i = 1; i < labels.length; i++) if (labels[i].y - labels[i - 1].y < 14) labels[i].y = labels[i - 1].y + 14;
@@ -368,10 +416,10 @@ function drawTempChart() {
   }
 
   const cross = svg("line", { y1: pad.t, y2: H - pad.b, class: "crosshair", visibility: "hidden" });
-  const dm = svg("circle", { r: 4.5, class: "dot-meat", visibility: "hidden" });
+  const meatDots = meatKeys.map((k, i) => [svg("circle", { r: 4.5, class: i === 0 || k === "meat:plain" ? "dot-meat" : "dot-meat2", visibility: "hidden" }), k]);
   const dp = svg("circle", { r: 4.5, class: "dot-pit", visibility: "hidden" });
-  root.append(cross, dm, dp);
-  charts.temp = { host, xs, ys, pts, pad, W, H, t0, t1, cross, dots: [[dm, "core_f"], [dp, "pit_f"]] };
+  root.append(cross, ...meatDots.map(([d]) => d), dp);
+  charts.temp = { host, xs, ys, pts, pad, W, H, t0, t1, cross, serials: multi ? serials : [], dots: [...meatDots, [dp, "pit_f"]] };
 }
 
 function drawFanChart() {
@@ -427,7 +475,9 @@ function drawTable() {
     const tr = el("tr");
     tr.append(
       el("td", {}, new Date(p.t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })),
-      el("td", { class: "num" }, p.core_f == null ? "–" : fmtTemp(p.core_f, 1) + deg()),
+      el("td", { class: "num" }, p.core_f == null ? "–" : fmtTemp(p.core_f, 1) + deg() +
+        (p.probes && Object.keys(p.probes).length > 1
+          ? " (" + Object.entries(p.probes).map(([sn, v]) => `${probeLabel(sn)} ${fmtTemp(v, 1)}`).join(", ") + ")" : "")),
       el("td", { class: "num" }, p.pit_f == null ? "–" : fmtTemp(p.pit_f, 1) + deg()),
       el("td", { class: "num" }, p.setpoint_f == null ? "–" : fmtTemp(p.setpoint_f) + deg()),
       el("td", { class: "num" }, p.fan_pct == null ? "–" : Math.round(p.fan_pct) + "%"),
@@ -482,7 +532,10 @@ function onHover(ev) {
     r.append(n, el("b", {}, val));
     tip.append(r);
   };
-  if (p.core_f != null) row("lk-meat", "Meat", fmtTemp(p.core_f, 1) + deg());
+  const sns = (charts.temp && charts.temp.serials) || [];
+  if (sns.length > 1 && p.probes) {
+    sns.forEach((sn, i) => { if (p.probes[sn] != null) row(i === 0 ? "lk-meat" : "lk-meat2", probeLabel(sn), fmtTemp(p.probes[sn], 1) + deg()); });
+  } else if (p.core_f != null) row("lk-meat", "Meat", fmtTemp(p.core_f, 1) + deg());
   if (p.pit_f != null) row("lk-pit", "Pit", fmtTemp(p.pit_f, 1) + deg());
   if (p.setpoint_f != null) row("lk-set", "Set point", fmtTemp(p.setpoint_f) + deg());
   if (p.fan_pct != null) row("lk-fan", "Fan", Math.round(p.fan_pct) + "%");
@@ -596,13 +649,134 @@ function applyMeatDefaults() {
   updatePlan();
 }
 
+// A probe drawn small, tip on the left, with its eight sensors; the one it
+// reads as its core (the coldest point along it) is filled in the probe's
+// chart colour.
+function probeGlyph(coreSensor, cls) {
+  const g = svg("svg", { viewBox: "0 0 76 12", width: 76, height: 12, class: "probe-glyph", "aria-hidden": "true" });
+  g.append(svg("path", { d: "M1 6 L9 2.5 H72 a3.5 3.5 0 0 1 0 7 H9 Z", class: "probe-body" }));
+  g.append(svg("rect", { x: 60, y: 2.5, width: 15.5, height: 7, rx: 3.5, class: "probe-handle" }));
+  for (let i = 1; i <= 8; i++) {
+    const x = 9 + (i - 1) * 7.3;
+    g.append(i === coreSensor
+      ? svg("circle", { cx: x, cy: 6, r: 3.6, class: "probe-core " + cls })
+      : svg("circle", { cx: x, cy: 6, r: 1.1, class: "probe-sensor" }));
+  }
+  return g;
+}
+
+const ordinal = (n) => n + (["th", "st", "nd", "rd"][n % 10 > 3 || Math.floor(n / 10) === 1 ? 0 : n % 10] || "th");
+
+// The expanded Meat tile: every sensor of every probe, laid out like the
+// probe itself (T1 at the tip ... T8 at the handle), with the low, high and
+// average of each since the cook started.
+function setProbeDetail(open) {
+  ui.probeDetail = open;
+  localStorage.setItem("mise.probeDetail", open ? "1" : "0");
+  $("btn-probe-detail").setAttribute("aria-expanded", String(open));
+  $("btn-probe-detail").title = open ? "Hide sensors" : "Show every sensor";
+  $("meat-tile").classList.toggle("is-open", open);
+  $("probe-detail").hidden = !open;
+  placeProbeNotch();
+  if (ui.state) renderProbeDetail(ui.state);
+}
+
+// Point the panel's notch at the Meat tile it opened from.
+function placeProbeNotch() {
+  const panel = $("probe-detail");
+  if (panel.hidden) return;
+  const t = $("meat-tile").getBoundingClientRect();
+  const p = panel.getBoundingClientRect();
+  panel.style.setProperty("--notch-x", `${Math.round(t.left + t.width / 2 - p.left)}px`);
+}
+
+function tempParts(f) {
+  if (f == null || !isFinite(f)) return ["--", ""];
+  const [w, d] = fmtTemp(f, 1).split(".");
+  return [w, d == null ? "" : d];
+}
+
+function renderProbeDetail(s) {
+  if (!ui.probeDetail) return;
+  const ds = s.probe_details || [];
+  const body = $("pd-body");
+  if (ds.length === 0) {
+    body.replaceChildren(el("p", { class: "muted pd-empty" }, "No probe heard in the last minute."));
+    $("pd-since").textContent = "";
+    return;
+  }
+  const since = ds.map((d) => new Date(d.since)).sort((a, b) => a - b)[0];
+  $("pd-since").textContent = `▼ low · ▲ high · μ average, since ${s.cook ? "the cook started" : fmtClock(since)}`;
+  const many = ds.length > 1;
+  body.replaceChildren(...ds.map((d, i) => {
+    const name = d.probe_id ? `Probe ${d.probe_id}` : `Probe …${d.serial.slice(-4)}`;
+    const status = d.not_inserted ? "Not inserted"
+      : s.cook && !d.in_cook ? "Not in this cook"
+      : many && d.driving ? "In the meat · coldest" : "In the meat";
+    const head = el("div", { class: "pd-head" });
+    head.append(probeGlyph(d.core_sensor, i === 0 ? "c1" : "c2"), el("strong", {}, name), el("span", { class: "muted" }, status));
+    if (d.battery_low) head.append(el("span", { class: "probe-badge muted-badge" }, "⚠ Battery low"));
+    const grid = el("div", { class: "pd-grid" });
+    for (let k = 0; k < 8; k++) {
+      const n = k + 1;
+      const role = n === d.core_sensor ? "core" : n === d.ambient_sensor ? "ambient" : n === d.surface_sensor ? "surface" : "";
+      const cell = el("div", { class: "pd-cell" + (role ? " role-" + role : "") });
+      const top = el("div", { class: "pd-top" });
+      top.append(el("span", { class: "pd-t" }, `T${n}`));
+      if (role) top.append(el("span", { class: "pd-role" }, { core: "Core", surface: "Surface", ambient: "Ambient" }[role]));
+      const [w, frac] = tempParts(d.temps_f[k]);
+      const val = el("div", { class: "pd-val" });
+      val.append(document.createTextNode(w));
+      if (frac) val.append(el("sup", {}, frac));
+      const stats = el("dl", { class: "pd-stats" });
+      for (const [sym, label, v] of [["▼", "Low", d.min_f[k]], ["▲", "High", d.max_f[k]], ["μ", "Average", d.mean_f[k]]]) {
+        const dt = el("dt", { title: label });
+        dt.append(el("span", { "aria-hidden": "true" }, sym), el("span", { class: "vh" }, label));
+        stats.append(dt, el("dd", {}, fmtTemp(v)));
+      }
+      const main = el("div", { class: "pd-main" });
+      main.append(val, stats);
+      cell.append(top, main);
+      grid.append(cell);
+    }
+    const block = el("div", { class: "pd-probe" });
+    block.append(head, grid);
+    return block;
+  }));
+}
+
+// The probe rows in the Meat tile: one quiet line for a single probe, a
+// line per probe (temperature, core sensor, which is coldest) for several.
+function renderMeatProbes(c) {
+  const box = $("meat-probes");
+  const many = c.probes && c.probes.length > 1;
+  const rows = many
+    ? c.probes.slice().sort((a, b) => (a.probe_id || 9) - (b.probe_id || 9))
+    : c.meat_f != null ? [{ serial: c.probe_serial, probe_id: c.probe_id, core_sensor: c.core_sensor, driving: true }] : [];
+  box.replaceChildren(...rows.map((p, i) => {
+    const name = p.probe_id ? `Probe ${p.probe_id}` : `…${(p.serial || "").slice(-4)}`;
+    const row = el("div", { class: "probe-row" + (many && p.driving ? " is-driving" : "") });
+    if (p.core_sensor) {
+      row.title = `${name} reads its core at T${p.core_sensor}, the ${ordinal(p.core_sensor)} sensor from the tip`;
+    }
+    row.append(el("span", { class: "probe-name" }, many ? `P${p.probe_id || "?"}` : name));
+    if (many) row.append(el("span", { class: "probe-temp" }, `${fmtTemp(p.core_f)}°`));
+    if (p.core_sensor) {
+      row.append(probeGlyph(p.core_sensor, i === 0 || !many ? "c1" : "c2"), el("span", { class: "probe-t" }, `T${p.core_sensor}`));
+    }
+    if (c.not_inserted) {
+      if (!many || i === 0) row.append(el("span", { class: "probe-badge muted-badge" }, "Not in meat"));
+    } else if (many && p.driving) row.append(el("span", { class: "probe-badge" }, "Coldest"));
+    return row;
+  }));
+}
+
 function formRequest() {
   return {
     meat: $("f-meat").value,
     weight_lb: parseFloat($("f-weight").value),
     target_f: fromUnit(parseFloat($("f-target").value)),
     pit_f: fromUnit(parseFloat($("f-pit").value)),
-    probe_serial: $("f-probe").value,
     name: $("f-name").value,
   };
 }
@@ -792,11 +966,15 @@ function setExpanded(on) {
   }
 }
 $("btn-expand").addEventListener("click", () => setExpanded(!$("chart-card").classList.contains("expanded")));
+$("btn-probe-detail").addEventListener("click", () => setProbeDetail(!ui.probeDetail));
+$("pd-close").addEventListener("click", () => { setProbeDetail(false); $("btn-probe-detail").focus(); });
+window.addEventListener("resize", placeProbeNotch);
 document.addEventListener("fullscreenchange", () => { if (!document.fullscreenElement) setExpanded(false); });
 document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") setExpanded(false); });
 
 (async function init() {
   setUnit(ui.unit, false);
+  setProbeDetail(ui.probeDetail || location.hash === "#sensors");
   try {
     await loadMeats();
     await Promise.all([refresh(), loadHistory()]);

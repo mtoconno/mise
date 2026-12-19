@@ -119,3 +119,34 @@ func TestOddPathAndAtomicModelSave(t *testing.T) {
 		t.Errorf("animal factors not saved: %+v", afs)
 	}
 }
+
+func TestPerProbeTemps(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "mise.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	c := &Cook{Name: "two probes", Meat: "brisket", WeightLb: 12, TargetF: 203, PitF: 250, Source: "ble", StartedAt: time.UnixMilli(1_700_000_000_000)}
+	if err := s.CreateCook(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	core := 171.0
+	t0 := c.StartedAt.Add(time.Minute)
+	if err := s.AddReading(ctx, c.ID, Reading{T: t0, CoreF: &core, Probes: map[string]float64{"A": 171, "B": 178}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddReading(ctx, c.ID, Reading{T: t0.Add(time.Minute), CoreF: &core, Probes: map[string]float64{"A": 171}}); err != nil {
+		t.Fatal(err)
+	}
+	rs, err := s.Readings(ctx, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rs) != 2 || rs[0].Probes["B"] != 178 || rs[0].Probes["A"] != 171 {
+		t.Fatalf("per-probe temps not round-tripped: %+v", rs)
+	}
+	if len(rs[1].Probes) != 1 || rs[1].Probes["A"] != 171 {
+		t.Errorf("a one-entry probe map should round-trip: %+v", rs[1].Probes)
+	}
+}

@@ -213,3 +213,196 @@ func TestConcurrentRetrainAllSafe(t *testing.T) {
 		t.Fatalf("concurrent RetrainAll error: %v", err)
 	}
 }
+
+func probe(serial string, id int, core, ambient float64) telemetry.Reading {
+	return telemetry.Reading{Probe: &telemetry.Probe{Serial: serial, ProbeID: id, Mode: "normal", CoreF: core, SurfaceF: core + 20, AmbientF: ambient}}
+}
+
+// Two probes in one cut: the coldest drives the estimate, the pit is their
+// mean ambient, and each probe's temperature is recorded.
+func TestTwoProbesColdestDrives(t *testing.T) {
+	clk := &fakeClock{now: time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)}
+	m, st := newTestManager(t, clk)
+	feed := func(flat, point float64) {
+		for _, r := range []telemetry.Reading{probe("AAAA0001", 1, flat, 250), probe("BBBB0002", 2, point, 246)} {
+			r.Time = clk.Now()
+			m.Ingest(r)
+		}
+	}
+	feed(60, 58)
+	c, err := m.StartCook(context.Background(), StartRequest{Meat: "brisket", WeightLb: 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ProbeSerial != "AAAA0001,BBBB0002" {
+		t.Fatalf("cook should use both probes heard at start, got %q", c.ProbeSerial)
+	}
+	clk.Advance(30 * time.Second)
+	feed(171, 165) // the point (probe 2) is colder
+	s := m.State()
+	cur := s.Current
+	if cur.MeatF == nil || *cur.MeatF != 165 || cur.ProbeSerial != "BBBB0002" {
+		t.Errorf("coldest probe should drive: meat=%v probe=%s", cur.MeatF, cur.ProbeSerial)
+	}
+	if cur.PitF == nil || *cur.PitF != 248 || cur.PitSource != "probe_ambient" {
+		t.Errorf("pit should be the mean ambient, got %v (%s)", cur.PitF, cur.PitSource)
+	}
+	if len(cur.Probes) != 2 || !cur.Probes[0].Driving || cur.Probes[0].ProbeID != 2 {
+		t.Errorf("probe list: %+v", cur.Probes)
+	}
+	clk.Advance(30 * time.Second)
+	feed(180, 182) // now the flat is colder
+	if cur := m.State().Current; cur.ProbeSerial != "AAAA0001" || *cur.MeatF != 180 {
+		t.Errorf("driving probe should follow the coldest: %+v", cur)
+	}
+	rs, err := st.Readings(context.Background(), c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rs[1:] { // every point after the start has both probes
+		if len(r.Probes) != 2 || *r.CoreF != min(r.Probes["AAAA0001"], r.Probes["BBBB0002"]) {
+			t.Errorf("stored point: core %v probes %v", *r.CoreF, r.Probes)
+		}
+	}
+}
+
+// Probes out of the meat still show, but one in the meat wins over them.
+func TestNotInsertedProbesStillShow(t *testing.T) {
+	clk := &fakeClock{now: time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)}
+	m, _ := newTestManager(t, clk)
+	feed := func(serial string, id int, core float64, state string) {
+		r := probe(serial, id, core, 70)
+		r.Probe.Prediction = &telemetry.Prediction{State: state}
+		r.Time = clk.Now()
+		m.Ingest(r)
+	}
+	feed("AAAA0001", 1, 69, "not_inserted")
+	feed("BBBB0002", 2, 73, "not_inserted")
+	cur := m.State().Current
+	if cur.MeatF == nil || *cur.MeatF != 69 || !cur.NotInserted || len(cur.Probes) != 2 {
+		t.Fatalf("probes on the counter should still show: %+v", cur)
+	}
+	feed("BBBB0002", 2, 75, "warming")
+	cur = m.State().Current
+	if cur.MeatF == nil || *cur.MeatF != 75 || cur.NotInserted || cur.Probes != nil || cur.ProbeID != 2 {
+		t.Fatalf("the inserted probe should win: %+v", cur)
+	}
+}
+
+// One probe stays the simple case: no per-probe list, nothing extra stored,
+// and a probe that isn't part of the cook is ignored.
+func TestSingleProbeCookIgnoresOtherProbes(t *testing.T) {
+	clk := &fakeClock{now: time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)}
+	m, st := newTestManager(t, clk)
+	r := probe("AAAA0001", 1, 60, 250)
+	r.Time = clk.Now()
+	m.Ingest(r)
+	c, err := m.StartCook(context.Background(), StartRequest{Meat: "brisket", WeightLb: 12, ProbeSerials: []string{"aaaa0001"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+	for _, r := range []telemetry.Reading{probe("AAAA0001", 1, 150, 250), probe("CCCC0003", 3, 70, 70)} { // probe 3 is in the charger
+		r.Time = clk.Now()
+		m.Ingest(r)
+	}
+	cur := m.State().Current
+	if *cur.MeatF != 150 || cur.Probes != nil || *cur.PitF != 250 {
+		t.Errorf("single-probe cook picked up another probe: %+v", cur)
+	}
+	rs, _ := st.Readings(context.Background(), c.ID)
+	if rs[len(rs)-1].Probes != nil {
+		t.Error("single-probe point stored a probe map")
+	}
+}
+
+// The pit comes from the Engine, else a Gauge, else the probes' ambient
+// sensors (which read low: they sit in the meat's evaporative cooling).
+func TestGaugeIsThePitWithoutAnEngine(t *testing.T) {
+	clk := &fakeClock{now: time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)}
+	m, st := newTestManager(t, clk)
+	feed := func(rs ...telemetry.Reading) {
+		for _, r := range rs {
+			r.Time = clk.Now()
+			m.Ingest(r)
+		}
+	}
+	gauge := func(temp float64, present bool) telemetry.Reading {
+		return telemetry.Reading{Gauge: &telemetry.Gauge{Serial: "GG00000001", GaugeID: 1, TempF: temp, SensorPresent: present}}
+	}
+	feed(probe("AAAA0001", 1, 60, 231), gauge(262, true))
+	c, err := m.StartCook(context.Background(), StartRequest{Meat: "brisket", WeightLb: 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur := m.State().Current
+	if cur.PitF == nil || *cur.PitF != 262 || cur.PitSource != "gauge" {
+		t.Fatalf("pit should come from the Gauge: %v %q", cur.PitF, cur.PitSource)
+	}
+	clk.Advance(20 * time.Second)
+	feed(gauge(263, true), probe("AAAA0001", 1, 61, 231))
+	rs, _ := st.Readings(context.Background(), c.ID)
+	last := rs[len(rs)-1]
+	if *last.PitF != 263 || *last.AmbientF != 231 {
+		t.Errorf("stored point: pit %v ambient %v", *last.PitF, *last.AmbientF)
+	}
+
+	// Sensor unplugged: back to the probes.
+	clk.Advance(time.Second)
+	feed(gauge(-4, false))
+	if s := m.State(); s.Current.PitSource != "probe_ambient" || len(s.Gauges) != 1 || s.Gauges[0].SensorPresent {
+		t.Errorf("unplugged Gauge should fall back to probe ambient: %q %+v", s.Current.PitSource, s.Gauges)
+	}
+
+	// An Engine with a live control sensor wins.
+	feed(gauge(263, true), telemetry.Reading{Engine: &telemetry.Engine{Serial: "E1", HasStatus: true, ControlTempF: 250, ControlValid: true, SetPointF: 250}})
+	if cur := m.State().Current; cur.PitSource != "engine" || *cur.PitF != 250 {
+		t.Errorf("Engine should win: %v %q", *cur.PitF, cur.PitSource)
+	}
+}
+
+// The detail view's per-sensor low/high/average cover the current cook, and
+// a probe pushed into the meat after the start joins the cook.
+func TestProbeDetailsAndLateProbe(t *testing.T) {
+	clk := &fakeClock{now: time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)}
+	m, st := newTestManager(t, clk)
+	feed := func(serial string, id int, t1 float64, state string) {
+		r := probe(serial, id, t1, 240)
+		for i := range r.Probe.TempsF {
+			r.Probe.TempsF[i] = t1 + float64(i)*10
+		}
+		r.Probe.CoreSensor, r.Probe.SurfaceSensor, r.Probe.AmbientSensor = 1, 6, 8
+		if state != "" {
+			r.Probe.Prediction = &telemetry.Prediction{State: state}
+		}
+		r.Time = clk.Now()
+		m.Ingest(r)
+	}
+	feed("AAAA0001", 1, 300, "warming") // before the cook: not counted
+	c, err := m.StartCook(context.Background(), StartRequest{Meat: "brisket", WeightLb: 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []float64{40, 44, 42} {
+		clk.Advance(10 * time.Second)
+		feed("AAAA0001", 1, v, "warming")
+	}
+	d := m.State().Details
+	if len(d) != 1 || d[0].MinF[0] != 40 || d[0].MaxF[0] != 44 || d[0].MeanF[0] != 42 || d[0].TempsF[7] != 112 || !d[0].InCook || !d[0].Driving {
+		t.Fatalf("details: %+v", d)
+	}
+
+	// A second probe on the counter doesn't join; once it's in the meat it does.
+	feed("BBBB0002", 2, 70, "not_inserted")
+	if got, _ := st.GetCook(context.Background(), c.ID); got.ProbeSerial != "AAAA0001" {
+		t.Errorf("probe on the counter joined: %q", got.ProbeSerial)
+	}
+	clk.Advance(10 * time.Second)
+	feed("BBBB0002", 2, 41, "warming")
+	if got, _ := st.GetCook(context.Background(), c.ID); got.ProbeSerial != "AAAA0001,BBBB0002" {
+		t.Errorf("inserted probe didn't join: %q", got.ProbeSerial)
+	}
+	if cur := m.State().Current; len(cur.Probes) != 2 || *cur.MeatF != 41 {
+		t.Errorf("late probe should now count: %+v", cur)
+	}
+}

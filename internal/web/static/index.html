@@ -32,9 +32,16 @@
       <div class="tile-value"><span id="pit-val">--</span><span class="unit u-deg">°F</span></div>
       <div class="tile-sub" id="pit-sub">Waiting for data</div>
     </article>
-    <article class="tile">
-      <h2 class="tile-label"><span class="key key-meat"></span>Meat</h2>
+    <article class="tile" id="meat-tile">
+      <h2 class="tile-label"><span class="key key-meat"></span>Meat
+        <button id="btn-probe-detail" class="icon-btn" type="button" aria-expanded="false" aria-controls="probe-detail" title="Show every sensor">
+          <svg class="ico ico-expand" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg>
+          <svg class="ico ico-collapse" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2v4H2M14 6h-4V2M10 14v-4h4M2 10h4v4"/></svg>
+          <span class="vh">Probe sensors</span>
+        </button>
+      </h2>
       <div class="tile-value"><span id="meat-val">--</span><span class="unit u-deg">°F</span></div>
+      <div id="meat-probes" class="probe-rows"></div>
       <div class="tile-sub" id="meat-sub">No probe yet</div>
       <div class="bar" aria-hidden="true"><div id="meat-bar" class="bar-fill"></div></div>
     </article>
@@ -49,6 +56,18 @@
       <div class="tile-sub"><span id="eta-line">Start a cook to get an estimate</span></div>
       <div class="tile-sub muted" id="range-line"></div>
     </article>
+  </section>
+
+  <section class="card probe-detail" id="probe-detail" hidden aria-labelledby="pd-title">
+    <div class="pd-bar">
+      <h2 id="pd-title"><span class="key key-meat"></span>Probe sensors</h2>
+      <span class="pd-since" id="pd-since"></span>
+      <button id="pd-close" class="icon-btn" type="button" title="Hide sensors">
+        <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        <span class="vh">Hide probe sensors</span>
+      </button>
+    </div>
+    <div id="pd-body" class="pd-body"></div>
   </section>
 
   <div class="grid">
@@ -87,15 +106,10 @@
           <label>Meat
             <select id="f-meat" name="meat"></select>
           </label>
-          <div class="row2">
+          <div class="row3">
             <label>Weight (lb)
               <input id="f-weight" name="weight_lb" type="number" step="0.1" min="0.5" max="60" required>
             </label>
-            <label>Probe
-              <select id="f-probe" name="probe_serial"><option value="">Auto</option></select>
-            </label>
-          </div>
-          <div class="row2">
             <label><span>Target (<span class="u-deg">°F</span>)</span>
               <input id="f-target" name="target_f" type="number" step="1" required>
             </label>

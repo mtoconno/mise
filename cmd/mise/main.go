@@ -93,6 +93,7 @@ func serve(ctx context.Context, log *slog.Logger, args []string) error {
 	dbPath := fs.String("db", env("MISE_DB", "data/mise.db"), "SQLite database file (MISE_DB)")
 	src := fs.String("source", env("MISE_SOURCE", "ble"), "data source: ble, sim or none (MISE_SOURCE)")
 	simSpeed := fs.Float64("sim-speed", envFloat("MISE_SIM_SPEED", 60), "simulator speed-up factor (MISE_SIM_SPEED)")
+	simProbes := fs.Int("sim-probes", int(envFloat("MISE_SIM_PROBES", 1)), "simulated probes in the meat, 1 or 2 (MISE_SIM_PROBES)")
 	bleConnect := fs.Bool("ble-connect", envBool("MISE_BLE_CONNECT", true), "connect to a MeatNet node/Engine for fan data (MISE_BLE_CONNECT)")
 	learnSim := fs.Bool("learn-from-sim", envBool("MISE_LEARN_FROM_SIM", false), "let simulated cooks train the model (MISE_LEARN_FROM_SIM)")
 	fs.Parse(args)
@@ -115,8 +116,8 @@ func serve(ctx context.Context, log *slog.Logger, args []string) error {
 	case "ble":
 		s = &source.BLE{Connect: *bleConnect, Log: log}
 	case "sim":
-		s = &source.Sim{Speed: *simSpeed}
-		log.Info("simulator enabled", "speed", *simSpeed)
+		s = &source.Sim{Speed: *simSpeed, Probes: *simProbes}
+		log.Info("simulator enabled", "speed", *simSpeed, "probes", *simProbes)
 	case "none":
 		// Readings arrive only via POST /api/ingest.
 	default:

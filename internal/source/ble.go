@@ -120,7 +120,14 @@ func (b *BLE) handleAdvert(res bluetooth.ScanResult, emit func(telemetry.Reading
 				emit(telemetry.Reading{Time: now, Engine: telemetry.FromEngineAdvert(a)})
 			}
 			b.noteCandidate(res.Address, pt, now)
-		case combustion.ProductDisplay, combustion.ProductBooster, combustion.ProductGauge:
+		case combustion.ProductGauge:
+			// A Gauge's own advert (its node adverts, repeating probes,
+			// arrive as ProductNode).
+			if g, err := combustion.ParseGaugeAdvert(data); err == nil {
+				emit(telemetry.Reading{Time: now, Gauge: telemetry.FromGauge(g)})
+			}
+			b.noteCandidate(res.Address, pt, now)
+		case combustion.ProductDisplay, combustion.ProductBooster:
 			b.noteCandidate(res.Address, pt, now)
 		}
 	}
@@ -264,6 +271,11 @@ func (b *BLE) subscribe(dev bluetooth.Device, emit func(telemetry.Reading)) erro
 				if e, err := combustion.ParseEngineStatus(m.Payload); err == nil {
 					b.touch(now)
 					emit(telemetry.Reading{Time: now, Engine: telemetry.FromEngineStatus(e)})
+				}
+			case combustion.MsgGaugeStatus:
+				if g, err := combustion.ParseGaugeStatus(m.Payload); err == nil {
+					b.touch(now)
+					emit(telemetry.Reading{Time: now, Gauge: telemetry.FromGauge(g)})
 				}
 			case combustion.MsgHeartbeat:
 				b.touch(now)

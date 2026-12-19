@@ -165,3 +165,61 @@ func TestNodeStreamReassembly(t *testing.T) {
 		t.Fatalf("recovery failed: %+v", msgs)
 	}
 }
+
+// An all-zero slot (serial 0, temps decoding to -20C) must never become a
+// probe: it showed up as a phantom probe reading -4F.
+func TestSerialZeroRejected(t *testing.T) {
+	d := make([]byte, probeAdvertLen)
+	d[0] = byte(ProductNode)
+	if _, err := ParseProbeAdvert(d); err == nil {
+		t.Error("serial-0 advert accepted")
+	}
+	if _, err := ParseNodeProbeStatus(make([]byte, 105)); err == nil {
+		t.Error("serial-0 probe status accepted")
+	}
+}
+
+// gaugeTemp encodes °C the way a Gauge sends it: 13 bits of 0.1 °C from -20.
+func gaugeTemp(c float64) []byte {
+	raw := uint16((c+20)*10 + 0.5)
+	return []byte{byte(raw), byte(raw >> 8)}
+}
+
+func TestGaugeAdvert(t *testing.T) {
+	adv := []byte{byte(ProductGauge)}
+	adv = append(adv, []byte("GG12345678")...)
+	adv = append(adv, gaugeTemp(121.5)...)
+	adv = append(adv, 0x01|0x04)          // sensor present, battery low
+	adv = append(adv, 100, 0, 0, 0, 0, 0) // battery %, alarms, preferences
+	adv = append(adv, 2, 0)               // gauge ID 2 (shown as 3), reserved
+	g, err := ParseGaugeAdvert(adv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Serial != "GG12345678" || math.Abs(g.TempC-121.5) > 0.05 || !g.SensorPresent || g.Overheating || !g.BatteryLow || !g.HasID || g.ID != 2 {
+		t.Errorf("bad gauge advert: %+v", g)
+	}
+	// Older firmware: no ID byte.
+	if g, err := ParseGaugeAdvert(adv[:14]); err != nil || g.HasID {
+		t.Errorf("short gauge advert: %+v, %v", g, err)
+	}
+	if _, err := ParseGaugeAdvert(adv[:10]); err == nil {
+		t.Error("truncated advert accepted")
+	}
+}
+
+func TestGaugeStatus(t *testing.T) {
+	p := []byte("GG12345678")
+	p = append(p, 1, 2, 3, 4, 0xE8, 0x03) // session, sample period
+	p = append(p, gaugeTemp(0)...)        // no sensor: raw 0 would read -20 °C
+	p = append(p, 0x00)                   // sensor missing
+	p = append(p, make([]byte, 8+1+4+1+1)...)
+	p = append(p, 0)
+	g, err := ParseGaugeStatus(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.SensorPresent || !g.HasID || g.ID != 0 {
+		t.Errorf("bad gauge status: %+v", g)
+	}
+}
