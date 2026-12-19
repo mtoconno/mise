@@ -1,0 +1,5 @@
+# Every file in the repository is owned by the repository owner, so GitHub
+# asks for their review on every pull request. To make that review required,
+# turn on "Require review from Code Owners" in the branch protection rule (or
+# ruleset) for the default branch.
+* @mtoconno
