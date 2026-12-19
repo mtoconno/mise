@@ -1,0 +1,6 @@
+.git
+data
+backups
+bin
+*.db
+.env

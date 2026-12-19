@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mise · barbecue dashboard</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔥</text></svg>">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="viz-root">
+<header class="top">
+  <div class="brand">mise<span class="brand-sub">barbecue</span></div>
+  <div class="top-right">
+    <span id="conn" class="pill pill-off" role="status"><span class="dot"></span><span id="conn-text">Connecting…</span></span>
+    <div class="seg" role="group" aria-label="Temperature units">
+      <button id="unit-f" class="seg-btn on" type="button">°F</button>
+      <button id="unit-c" class="seg-btn" type="button">°C</button>
+    </div>
+  </div>
+</header>
+
+<main>
+  <div id="viewing-past" class="banner" hidden>
+    <span>Viewing a past cook: <strong id="past-name"></strong></span>
+    <button id="back-live" class="btn btn-ghost" type="button">Back to live</button>
+  </div>
+
+  <section class="tiles" aria-label="Current readings">
+    <article class="tile">
+      <h2 class="tile-label"><span class="key key-pit"></span>Pit</h2>
+      <div class="tile-value"><span id="pit-val">--</span><span class="unit u-deg">°F</span></div>
+      <div class="tile-sub" id="pit-sub">Waiting for data</div>
+    </article>
+    <article class="tile">
+      <h2 class="tile-label"><span class="key key-meat"></span>Meat</h2>
+      <div class="tile-value"><span id="meat-val">--</span><span class="unit u-deg">°F</span></div>
+      <div class="tile-sub" id="meat-sub">No probe yet</div>
+      <div class="bar" aria-hidden="true"><div id="meat-bar" class="bar-fill"></div></div>
+    </article>
+    <article class="tile">
+      <h2 class="tile-label"><span class="key key-fan"></span>Fan</h2>
+      <div class="tile-value"><span id="fan-val">--</span><span class="unit">%</span></div>
+      <div class="tile-sub" id="fan-sub">No Engine connected</div>
+    </article>
+    <article class="tile tile-hero">
+      <h2 class="tile-label">Time remaining <span id="phase" class="chip" hidden></span></h2>
+      <div class="tile-value hero" id="remain-val">--</div>
+      <div class="tile-sub"><span id="eta-line">Start a cook to get an estimate</span></div>
+      <div class="tile-sub muted" id="range-line"></div>
+    </article>
+  </section>
+
+  <div class="grid">
+    <section class="card chart-card" id="chart-card" aria-labelledby="chart-title">
+      <div class="card-head">
+        <h2 id="chart-title">Temperatures</h2>
+        <div class="head-right">
+        <div class="legend" aria-hidden="true">
+          <span><i class="lk lk-meat"></i>Meat</span>
+          <span><i class="lk lk-pit"></i>Pit</span>
+          <span><i class="lk lk-set"></i>Set point</span>
+          <span><i class="lk lk-target"></i>Target</span>
+          <span><i class="lk-spritz"></i>Spritz</span>
+        </div>
+        <button id="btn-expand" class="btn btn-small" type="button" aria-pressed="false">
+          <svg class="ico ico-expand" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg>
+          <svg class="ico ico-collapse" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2v4H2M14 6h-4V2M10 14v-4h4M2 10h4v4"/></svg>
+          <span id="expand-label">Full screen</span>
+        </button>
+        </div>
+      </div>
+      <div id="chart" class="chart" role="img" aria-label="Pit and meat temperature over time"></div>
+      <h3 class="sub-title">Fan speed</h3>
+      <div id="fan-chart" class="chart chart-small" role="img" aria-label="Fan speed over time"></div>
+      <div id="tooltip" class="tooltip" hidden></div>
+      <details class="table-view">
+        <summary>Data table</summary>
+        <div class="table-scroll"><table id="data-table"><thead><tr><th>Time</th><th>Meat</th><th>Pit</th><th>Set point</th><th>Fan</th></tr></thead><tbody></tbody></table></div>
+      </details>
+    </section>
+
+    <aside class="side">
+      <section class="card" id="start-card" aria-labelledby="start-title">
+        <h2 id="start-title">Start a cook</h2>
+        <form id="start-form" autocomplete="off">
+          <label>Meat
+            <select id="f-meat" name="meat"></select>
+          </label>
+          <div class="row2">
+            <label>Weight (lb)
+              <input id="f-weight" name="weight_lb" type="number" step="0.1" min="0.5" max="60" required>
+            </label>
+            <label>Probe
+              <select id="f-probe" name="probe_serial"><option value="">Auto</option></select>
+            </label>
+          </div>
+          <div class="row2">
+            <label><span>Target (<span class="u-deg">°F</span>)</span>
+              <input id="f-target" name="target_f" type="number" step="1" required>
+            </label>
+            <label><span>Pit (<span class="u-deg">°F</span>)</span>
+              <input id="f-pit" name="pit_f" type="number" step="1" required>
+            </label>
+          </div>
+          <label><span>Name <span class="muted">(optional)</span></span>
+            <input id="f-name" name="name" type="text" maxlength="80" placeholder="e.g. Saturday brisket">
+          </label>
+          <div class="plan" id="plan-box" aria-live="polite"></div>
+          <button class="btn btn-primary" type="submit">Start cook</button>
+          <p class="form-err" id="start-err" role="alert"></p>
+        </form>
+      </section>
+
+      <section class="card" id="cook-card" hidden aria-labelledby="cook-title">
+        <h2 id="cook-title">Current cook</h2>
+        <dl class="facts" id="cook-facts"></dl>
+        <div class="actions" role="group" aria-label="During the cook">
+          <button id="btn-spritz" class="btn" type="button">Add spritz</button>
+          <button id="btn-wrap" class="btn" type="button">Mark wrapped</button>
+        </div>
+        <p class="undo" id="spritz-undo" hidden aria-live="polite"><span id="spritz-msg">Spritz added at</span> <span id="spritz-time"></span> <button id="btn-undo-spritz" class="link" type="button">Undo</button></p>
+        <div class="actions actions-end" role="group" aria-label="End the cook">
+          <button id="btn-finish" class="btn btn-primary" type="button">Finish cook</button>
+          <button id="btn-discard" class="btn btn-ghost" type="button">Discard</button>
+        </div>
+        <p class="hint" id="finish-hint"></p>
+      </section>
+
+      <section class="card" id="model-card" hidden aria-labelledby="model-title">
+        <h2 id="model-title">Estimate Confidence</h2>
+        <dl class="facts" id="model-facts"></dl>
+        <ul class="warnings" id="warnings"></ul>
+      </section>
+    </aside>
+  </div>
+
+  <section class="card" aria-labelledby="hist-title">
+    <div class="card-head">
+      <h2 id="hist-title">Past cooks</h2>
+      <button id="btn-retrain" class="btn btn-ghost" type="button">Retrain model</button>
+    </div>
+    <div class="table-scroll">
+      <table class="history">
+        <thead><tr><th>Date</th><th>Cook</th><th>Meat</th><th class="num">Weight</th><th class="num">Avg pit</th><th class="num">Time to target</th><th class="num">Plan error</th><th>Status</th><th></th></tr></thead>
+        <tbody id="history-body"><tr><td colspan="9" class="muted">No cooks yet.</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+</main>
+<footer class="foot muted small">Data from Combustion Inc. devices over Bluetooth. <span id="src-line"></span></footer>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

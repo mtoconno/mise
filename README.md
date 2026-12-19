@@ -1,1 +1,119 @@
 # mise
+
+A single-page barbecue dashboard for [Combustion Inc.](https://combustion.inc) thermometers. It shows live pit temperature, meat temperature and fan speed. It also estimates how long the cook has left and when it will be done, and it gets more accurate with every cook you finish.
+
+- **Live readings** from the Predictive Probe, plus fan speed from the Combustion Engine, over Bluetooth LE.
+- **Cook-time estimate**, with a likely range, the stall detected as it happens, and a finish time.
+- **History** of every cook in a local SQLite file. Each finished cook retrains the model for that meat.
+
+## Quick start
+
+You need Go 1.27+ (`brew install go`).
+
+```sh
+make sim     # simulated pit and probe at 60x speed: a 12-hour cook takes 12 minutes
+make run     # the real thing: reads your Combustion devices over Bluetooth
+```
+
+Open <http://localhost:8080>, pick the meat, weight and pit temperature, and press **Start cook**. When the meat hits its target, press **Finish cook** to save it and retrain the model.
+
+On macOS the first `make run` asks for Bluetooth permission for your terminal app (System Settings → Privacy & Security → Bluetooth). If you see "enable bluetooth adapter" errors, grant it and restart.
+
+## Where the data lives
+
+Everything is stored in one SQLite file, `data/mise.db`, in this folder. Nothing runs in the background: the file just sits on disk between cooks.
+
+- **Running natively** (`make run`): the app writes straight to `data/mise.db`.
+- **Running in Docker**: `docker-compose.yml` bind-mounts `./data` into the container at `/data`. The container writes to the same file on your disk, so history survives stopping, rebuilding or deleting the container. It is the same file a native run uses.
+- **Backups** are optional, since the file is already on your disk. For a consistent copy while the app is running, `make backup` writes a timestamped copy to `backups/`. When the app is stopped, copying the file works too.
+
+Don't point two running copies of mise (say, a native one and a Docker one) at the same file simultaneously.
+
+## Docker
+
+```sh
+make docker-up            # = docker compose up -d --build
+open http://localhost:8080
+```
+
+The image is a small static binary on distroless (no shell), running as a non-root user. On a **Linux** host the container user (uid 65532) needs write access to the mounted folder: `sudo chown -R 65532:65532 data`. Docker Desktop on macOS handles this for you.
+
+By default the container's port is published on `127.0.0.1` only, so nothing else on your network can reach the dashboard. To open it to your network (another device, or a bridge on a different machine), set `MISE_BIND=0.0.0.0` in `.env` and set `MISE_PASSWORD` as well. A reverse proxy on the same host can reach `127.0.0.1` without this.
+
+Containers on macOS can't reach Bluetooth, so the Docker setup expects readings from a **bridge** (next section). To try the container without hardware, use `MISE_SOURCE=sim docker compose up --build`.
+
+## Hosting on a server, with a Bluetooth bridge
+
+Bluetooth only reaches ~30-50 m, so a server elsewhere can't hear the thermometer. Instead, run the same binary in `bridge` mode on any machine near the grill (your Mac, a Raspberry Pi), and it forwards readings over HTTPS:
+
+```sh
+# on the server: in .env next to docker-compose.yml
+MISE_INGEST_TOKEN=<long random string>     # e.g. openssl rand -hex 32
+MISE_PASSWORD=<dashboard password>          # basic auth for the web UI
+
+# near the grill
+go run ./cmd/mise bridge -server https://bbq.example.com -token <same token>
+```
+
+The bridge queues readings while the server is unreachable or erroring, and retries. A batch the server rejects outright (wrong token, malformed or far-future readings) is logged and dropped, so one bad reading can't block the rest. Put the server behind HTTPS (Caddy, nginx, a Cloudflare tunnel); the event stream at `/api/events` must not be buffered by the proxy.
+
+## Configuration
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MISE_ADDR` | `:8080` | Listen address |
+| `MISE_DB` | `data/mise.db` | SQLite file (created if missing) |
+| `MISE_SOURCE` | `ble` (`none` in Docker) | `ble`, `sim`, or `none` (bridge/ingest only) |
+| `MISE_BLE_CONNECT` | `true` | Connect to an Engine/MeatNet node for fan speed and the probe's own prediction. With `false`, only temperatures are read, from advertisements |
+| `MISE_SIM_SPEED` | `60` | Simulator speed-up |
+| `MISE_LEARN_FROM_SIM` | `false` | Let simulated cooks train the model |
+| `MISE_INGEST_TOKEN` | (unset) | Enables `POST /api/ingest` for bridges |
+| `MISE_PASSWORD` | (unset) | Enables HTTP basic auth on the dashboard (any username) |
+| `MISE_LOG_LEVEL` | `info` | `debug` for request logs |
+| `MISE_BIND` | `127.0.0.1` | Docker Compose only: host address the port is published on. `0.0.0.0` exposes it to your network (set `MISE_PASSWORD`) |
+
+## How the data gets in
+
+There is no cloud API: Combustion devices speak Bluetooth LE ([spec](https://github.com/combustion-inc/combustion-documentation)).
+
+- **Temperatures** are decoded from advertisements, which every probe broadcasts and MeatNet nodes repeat. That needs no connection.
+- **Fan speed** exists only in the Engine's *Engine Status* (0x70) message, so mise connects to the Engine (or any MeatNet node) and listens on its UART service. The same connection delivers *Probe Status* (0x45), which includes the probe's own time-to-done prediction.
+- **Pit temperature** is the Engine's control temperature when available. Otherwise it is the probe's virtual ambient sensor.
+
+Nodes accept up to 4 connections and probes 3, so mise can run alongside the Combustion phone app.
+
+## How the estimate works
+
+The physics model, live fitting and learning live in [internal/estimator](internal/estimator/).
+
+1. **Physics prior.** Meat heats by Newton's law, `dT/dt = (T_pit − T) / τ(T)`. The time constant scales with the square of the cut's thickness (`k · weight^α`: α ≈ ⅔ for compact roasts, smaller for flat cuts like ribs). It also grows as the meat warms, since surface evaporation builds with temperature: `τ(T) ∝ 1 + γ·(T − 100°F)`. Collagen-heavy cuts (brisket, shoulder, ribs) **stall**: they plateau somewhere in a 150-182°F band and creep only a few degrees until the evaporation eases. Stall length is modelled from the weight, the pit temperature and whether the meat is wrapped (wrapping shortens it to about 60%).
+2. **Live fit.** Every 15 seconds the observed heating rate is regressed against the pit-to-meat gap to update τ for *this* piece of meat. The regression is regularised toward the prior, weights recent data more, and skips the first ~30-45 min while heat is still penetrating to the centre. The stall is located from the data when the meat climbs at under half the rate the model expects, and the fit then excludes just that interval. A Monte Carlo run over the remaining uncertainty gives the median and a 10-90% range. Without an Engine, the pit forecast is the median probe-ambient reading over the last 15 minutes, which ignores lid-open dips.
+3. **Spritzing.** Press **Add spritz** each time you spritz or mop (a second tap within 2 minutes is ignored; **Undo** removes a mis-tap). A spritz cools the surface, so the probe's core reading dips for a few minutes. The fit replaces each logged dip with a straight line from just before the spritz to where the temperature recovers, and a stall can't be detected right after a spritz. Without this, a dip can look like the start of the stall or a wrap. The minutes a spritz costs are *not* subtracted: if you spritz regularly, that is part of how fast meat cooks on your pit, and both the live fit and the learned parameters include it. On simulated cooks, adding a separate spritz forecast on top made estimates worse. Spritzes show as open dots on the meat line.
+4. **Combustion's prediction.** The probe's own estimate can't foresee a stall, so for stall-prone meats it's used only once the stall is behind you (for other meats, throughout). It's blended in log-time, with a weight learned from how well it did on past cooks.
+5. **Learning.** Finishing a cook that reached its target refits k, γ and the stall length from that cook's whole curve. Each cut's parameters become a recency-weighted average of your cooks, shrunk toward the defaults (worth two cooks), so one odd cook can't throw it off. Cuts of the same meat (beef, pork, poultry, lamb, fish) share what they learn: if your beef cooks run 20% faster than the defaults, a beef cut you've never cooked starts from that too. Stored predictions are scored against what actually happened, and that sets how much to trust the probe's own estimate. **Retrain model** recomputes everything from history.
+
+Discarded cooks and cooks that never reached their target stay in history but don't train the model. Deleting a cook retrains without it.
+
+## API
+
+| Method & path | |
+|---|---|
+| `GET /api/state` | Live snapshot: readings, current cook, estimate |
+| `GET /api/events` | Server-sent events: `state` and `point` |
+| `GET /api/series` | Data points for the current cook |
+| `POST /api/plan` | Pre-cook estimate for `{meat, weight_lb, target_f, pit_f}` |
+| `POST /api/cooks` | Start a cook |
+| `POST /api/cook/wrap` | Mark the current cook wrapped |
+| `POST /api/cook/spritz`, `DELETE /api/cook/spritz` | Log a spritz now; undo the last one |
+| `POST /api/cook/finish` | `{discard: bool}`; finish the current cook and retrain |
+| `GET /api/cooks`, `GET/PATCH/DELETE /api/cooks/{id}` | History |
+| `GET /api/meats`, `POST /api/model/retrain` | Presets and learned parameters |
+| `POST /api/ingest` | Bridge readings (bearer token) |
+
+## Development
+
+```sh
+make test    # decoder, estimator (synthetic cooks with hidden truth), store
+```
+
+Layout: `cmd/mise` (entry point), `internal/combustion` (BLE packet decoding), `internal/source` (Bluetooth and simulator), `internal/estimator` (model), `internal/cook` (live state, cook lifecycle, learning), `internal/store` (SQLite), `internal/web` (HTTP API and the embedded page).

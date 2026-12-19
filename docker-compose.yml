@@ -1,0 +1,29 @@
+# Runs the mise dashboard in a container.
+#
+# Cook history is written to ./data/mise.db on the host (bind mount), so it
+# persists across restarts, rebuilds and container removal.
+#
+#   docker compose up -d --build
+#   open http://localhost:8080
+#
+# Readings: containers on macOS cannot reach Bluetooth, so the container
+# receives readings from `mise bridge` running natively on a machine near the
+# grill (see README). Set MISE_SOURCE=sim to try it without hardware.
+
+services:
+  mise:
+    build: .
+    image: mise:latest
+    restart: unless-stopped
+    # Only this computer can reach the dashboard by default. To let a bridge
+    # or other devices on your network reach it, set MISE_BIND=0.0.0.0 in .env
+    # and set MISE_PASSWORD too.
+    ports:
+      - "${MISE_BIND:-127.0.0.1}:8080:8080"
+    volumes:
+      - ./data:/data
+    environment:
+      MISE_SOURCE: ${MISE_SOURCE:-none}
+      MISE_SIM_SPEED: ${MISE_SIM_SPEED:-60}
+      MISE_INGEST_TOKEN: ${MISE_INGEST_TOKEN:-}
+      MISE_PASSWORD: ${MISE_PASSWORD:-}

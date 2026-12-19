@@ -32,3 +32,10 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# mise
+/bin/
+/data/
+/backups/
+*.db
+*.db-journal

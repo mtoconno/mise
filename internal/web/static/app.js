@@ -1,0 +1,809 @@
+"use strict";
+
+// ---------------------------------------------------------------------------
+// State
+
+const ui = {
+  unit: localStorage.getItem("mise.unit") || "F",
+  state: null,
+  series: [],      // live series
+  meats: [],
+  past: null,      // {cook, readings, predictions} when viewing history
+};
+
+const $ = (id) => document.getElementById(id);
+const SVGNS = "http://www.w3.org/2000/svg";
+
+// ---------------------------------------------------------------------------
+// Formatting
+
+function toUnit(f) { return ui.unit === "C" ? (f - 32) * 5 / 9 : f; }
+function fromUnit(v) { return ui.unit === "C" ? v * 9 / 5 + 32 : v; }
+function fmtTemp(f, digits = 0) { return f == null ? "--" : toUnit(f).toFixed(digits); }
+function deg() { return ui.unit === "C" ? "°C" : "°F"; }
+
+function fmtDur(sec) {
+  if (sec == null || !isFinite(sec)) return "--";
+  sec = Math.max(0, Math.round(sec));
+  const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
+  if (h === 0) return `${m}m`;
+  if (m === 60) return `${h + 1}h 0m`;
+  return `${h}h ${m}m`;
+}
+function fmtClock(t) {
+  const d = new Date(t);
+  const now = new Date();
+  const opts = { hour: "numeric", minute: "2-digit" };
+  const s = d.toLocaleTimeString([], opts);
+  const dayDiff = Math.round((new Date(d.toDateString()) - new Date(now.toDateString())) / 864e5);
+  if (dayDiff === 1) return `${s} tomorrow`;
+  if (dayDiff > 1 || dayDiff < 0) return `${d.toLocaleDateString([], { weekday: "short" })} ${s}`;
+  return s;
+}
+// "12:41 – 1:59 AM tomorrow" when both ends share a day suffix.
+function fmtRange(a, b) {
+  const sa = fmtClock(a), sb = fmtClock(b);
+  const suf = (x) => (x.match(/ (tomorrow)$/) || [""])[0];
+  if (suf(sa) && suf(sa) === suf(sb)) return `${sa.slice(0, -suf(sa).length)} – ${sb}`;
+  return `${sa} – ${sb}`;
+}
+function fmtDate(t) { return new Date(t).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" }); }
+function meatName(id) { const m = ui.meats.find((x) => x.id === id); return m ? m.name : id; }
+
+const PHASES = { waiting: "Planning", heating: "Heating", stall: "Stall", post_stall: "Past the stall", done: "Done" };
+const FAN = { on: "Blowing", off: "Idle", paused: "Paused", lid_open: "Lid open", power_down: "Powered down" };
+
+function el(tag, attrs = {}, text) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (text != null) e.textContent = text;
+  return e;
+}
+function svg(tag, attrs = {}) {
+  const e = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  return e;
+}
+function fact(dl, k, v) { dl.append(el("dt", {}, k), el("dd", {}, v)); }
+
+async function api(method, path, body) {
+  const res = await fetch(path, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (res.status === 204) return null;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+// ---------------------------------------------------------------------------
+// Rendering: tiles
+
+function renderTiles() {
+  const s = ui.state;
+  if (!s) return;
+  const c = s.current;
+
+  // Connection pill.
+  const pill = $("conn");
+  pill.className = "pill " + (s.connected ? "pill-on" : s.last_reading ? "pill-stale" : "pill-off");
+  const srcName = { ble: "Bluetooth", sim: "Simulator", bridge: "Bridge", none: "Ingest only" }[s.source] || s.source;
+  $("conn-text").textContent = s.connected ? `Live · ${srcName}` : s.last_reading ? `No data for ${fmtDur((new Date(s.now) - new Date(s.last_reading)) / 1000)}` : `Waiting for devices · ${srcName}`;
+  $("src-line").textContent = `Source: ${srcName}.`;
+
+  // Pit.
+  $("pit-val").textContent = fmtTemp(c.pit_f);
+  const pitBits = [];
+  if (c.setpoint_f != null) pitBits.push(`Set ${fmtTemp(c.setpoint_f)}${deg()}`);
+  if (c.pit_source === "probe_ambient") pitBits.push("from probe ambient");
+  if (c.lid_open) pitBits.push("⚠ Lid open");
+  $("pit-sub").textContent = pitBits.join(" · ") || (c.pit_f == null ? "Waiting for data" : "");
+
+  // Meat.
+  $("meat-val").textContent = fmtTemp(c.meat_f);
+  const cook = s.cook;
+  const meatBits = [];
+  if (cook) meatBits.push(`Target ${fmtTemp(cook.target_f)}${deg()}`);
+  if (c.surface_f != null) meatBits.push(`Surface ${fmtTemp(c.surface_f)}${deg()}`);
+  if (s.probe && s.probe.battery_low) meatBits.push("⚠ Probe battery low");
+  $("meat-sub").textContent = meatBits.join(" · ") || (c.meat_f == null ? "No probe yet" : `Probe ${c.probe_serial}`);
+  $("meat-bar").style.width = `${Math.round((s.estimate ? s.estimate.progress : 0) * 100)}%`;
+
+  // Fan.
+  $("fan-val").textContent = c.fan_pct == null ? "--" : Math.round(c.fan_pct);
+  if (c.fan_pct != null) {
+    $("fan-sub").textContent = FAN[c.fan_state] || c.fan_state || "";
+  } else if (s.engine) {
+    $("fan-sub").textContent = "Engine seen; waiting for fan status";
+  } else {
+    $("fan-sub").textContent = "No Engine connected";
+  }
+
+  // Estimate.
+  const e = s.estimate;
+  const phase = $("phase");
+  if (cook && e) {
+    phase.hidden = false;
+    phase.textContent = PHASES[e.phase] || e.phase;
+    phase.className = "chip " + (e.phase === "stall" ? "stall" : e.phase === "done" ? "done" : "");
+    if (e.phase === "done") {
+      $("remain-val").textContent = "Ready";
+      $("eta-line").textContent = cook.target_reached_at ? `Hit target at ${fmtClock(cook.target_reached_at)}` : "Target reached";
+      $("range-line").textContent = `Cook time ${fmtDur(s.elapsed_s)}`;
+    } else {
+      $("remain-val").textContent = fmtDur(e.remaining_s);
+      $("eta-line").textContent = `Done around ${fmtClock(e.eta)}`;
+      $("range-line").textContent = `Likely ${fmtRange(e.eta_early, e.eta_late)} · elapsed ${fmtDur(s.elapsed_s)}`;
+    }
+  } else {
+    phase.hidden = true;
+    $("remain-val").textContent = "--";
+    $("eta-line").textContent = "Start a cook to get an estimate";
+    $("range-line").textContent = "";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering: side panels
+
+function renderSide() {
+  const s = ui.state;
+  if (!s) return;
+  const cook = s.cook;
+  $("start-card").hidden = !!cook || !!ui.past;
+  $("cook-card").hidden = !cook || !!ui.past;
+  $("model-card").hidden = !cook || !s.estimate || !!ui.past;
+
+  // Probe choices.
+  const sel = $("f-probe");
+  const want = ["", ...s.probes];
+  const have = [...sel.options].map((o) => o.value);
+  if (want.join() !== have.join()) {
+    const cur = sel.value;
+    sel.replaceChildren(...want.map((v) => el("option", { value: v }, v === "" ? "Auto" : v)));
+    sel.value = want.includes(cur) ? cur : "";
+  }
+
+  if (!cook) return;
+  const f = $("cook-facts");
+  f.replaceChildren();
+  fact(f, "Cook", cook.name);
+  fact(f, "Meat", `${meatName(cook.meat)}, ${cook.weight_lb} lb`);
+  fact(f, "Started", fmtClock(cook.started_at));
+  fact(f, "Pit plan", `${fmtTemp(cook.pit_f)}${deg()}`);
+  if (cook.initial_estimate_s != null) fact(f, "Initial plan", fmtDur(cook.initial_estimate_s));
+  if (cook.wrapped_at) fact(f, "Wrapped", fmtClock(cook.wrapped_at));
+  const sp = s.spritzes || [];
+  if (sp.length) fact(f, "Spritzes", `${sp.length} · last ${fmtClock(sp[sp.length - 1])}`);
+  if (cook.probe_serial) fact(f, "Probe", cook.probe_serial);
+  $("btn-wrap").disabled = !!cook.wrapped_at;
+  $("btn-wrap").textContent = cook.wrapped_at ? "Wrapped" : "Mark wrapped";
+  $("finish-hint").textContent = cook.target_reached_at
+    ? "Target reached. Finishing saves this cook and retrains the model for this meat."
+    : "Finishing before the target is reached keeps the cook but it won't train the model.";
+
+  const e = s.estimate;
+  if (!e) return;
+  const m = $("model-facts");
+  m.replaceChildren();
+  if (e.phase === "done") {
+    $("model-card").hidden = true;
+    return;
+  }
+  fact(m, "Confidence", e.confidence);
+  fact(m, "Heating rate now", `${e.rate_f_per_hour >= 0 ? "+" : ""}${(ui.unit === "C" ? e.rate_f_per_hour * 5 / 9 : e.rate_f_per_hour).toFixed(1)}${deg()}/h`);
+  if (e.stall_temp_f) {
+    fact(m, e.stall_temp_observed ? "Stall temp" : "Estimated stall temp",
+      `${e.stall_temp_observed ? "" : "~"}${fmtTemp(e.stall_temp_f)}${deg()}`);
+  } else {
+    fact(m, "Estimated stall temp", "No stall expected");
+  }
+  const w = $("warnings");
+  w.replaceChildren(...(e.warnings || []).map((t) => el("li", {}, t)));
+}
+
+// ---------------------------------------------------------------------------
+// Charts
+
+function seriesForChart() {
+  if (ui.past) return ui.past.readings;
+  return ui.series;
+}
+
+function niceStep(range, target) {
+  const raw = range / target;
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const n = raw / mag;
+  return (n < 1.5 ? 1 : n < 3 ? 2 : n < 7 ? 5 : 10) * mag;
+}
+
+function timeTicks(t0, t1, width) {
+  const span = t1 - t0;
+  const maxTicks = Math.max(2, Math.floor(width / 90));
+  const steps = [5, 10, 15, 30, 60, 120, 180, 240, 360].map((m) => m * 60e3);
+  const step = steps.find((s) => span / s <= maxTicks) || 720 * 60e3;
+  const ticks = [];
+  for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) ticks.push(t);
+  return ticks;
+}
+
+const charts = {}; // id -> {xScale, yScale, pts, pad, w, h}
+
+function linePath(pts, xs, ys, key) {
+  let d = "", pen = false, prevT = null;
+  for (const p of pts) {
+    const v = p[key];
+    if (v == null || (prevT != null && p._t - prevT > 5 * 60e3)) { pen = false; }
+    if (v != null) {
+      d += (pen ? "L" : "M") + xs(p._t).toFixed(1) + "," + ys(v).toFixed(1);
+      pen = true;
+    }
+    prevT = p._t;
+  }
+  return d;
+}
+
+function nearestPoint(pts, ts) {
+  let best = null, bd = Infinity;
+  for (const p of pts) { const d = Math.abs(p._t - ts); if (d < bd) { bd = d; best = p; } }
+  return bd <= 5 * 60e3 ? best : null;
+}
+
+function drawTempChart() {
+  const host = $("chart");
+  const W = host.clientWidth, H = host.clientHeight;
+  const pad = { l: 44, r: 56, t: 12, b: 24 };
+  const pts = seriesForChart().map((p) => ({ ...p, _t: new Date(p.t).getTime() }));
+  const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" });
+  host.replaceChildren(root);
+  if (pts.length < 2) {
+    const t = svg("text", { x: W / 2, y: H / 2, "text-anchor": "middle", class: "empty" });
+    t.textContent = ui.state && ui.state.connected ? "Collecting data…" : "Waiting for readings from your thermometer";
+    root.append(t);
+    charts.temp = null;
+    return;
+  }
+  const cook = ui.past ? ui.past.cook : ui.state && ui.state.cook;
+  const est = ui.past ? null : ui.state && ui.state.estimate;
+
+  let t0 = pts[0]._t, t1 = pts[pts.length - 1]._t;
+  // Leave room to show the predicted finish if it is near.
+  let showEta = false;
+  if (est && est.phase !== "done" && cook) {
+    const eta = new Date(est.eta).getTime();
+    if (eta - t1 < (t1 - t0) * 0.6 + 30 * 60e3) { t1 = Math.max(t1, new Date(est.eta_late).getTime()); showEta = true; }
+  }
+  t1 = Math.max(t1, t0 + 10 * 60e3);
+
+  const vals = [];
+  for (const p of pts) for (const k of ["core_f", "pit_f", "setpoint_f"]) if (p[k] != null) vals.push(toUnit(p[k]));
+  if (cook) vals.push(toUnit(cook.target_f));
+  if (!vals.length || W <= pad.l + pad.r || H <= pad.t + pad.b) {
+    // No temperatures yet, or the chart is hidden / too small to draw.
+    if (vals.length === 0 && W > 0) {
+      const t = svg("text", { x: W / 2, y: H / 2, "text-anchor": "middle", class: "empty" });
+      t.textContent = "Collecting data…";
+      root.append(t);
+    }
+    charts.temp = null;
+    return;
+  }
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  const step = niceStep(Math.max(hi - lo, 20), 5);
+  lo = Math.floor((lo - 5) / step) * step; hi = Math.ceil((hi + 5) / step) * step;
+
+  const xs = (t) => pad.l + (t - t0) / (t1 - t0) * (W - pad.l - pad.r);
+  const ys = (v) => pad.t + (1 - (toUnit(v) - lo) / (hi - lo)) * (H - pad.t - pad.b);
+  const ysRaw = (u) => pad.t + (1 - (u - lo) / (hi - lo)) * (H - pad.t - pad.b);
+
+  for (let v = lo; v <= hi + 1e-9; v += step) {
+    const y = ysRaw(v);
+    root.append(svg("line", { x1: pad.l, x2: W - pad.r, y1: y, y2: y, class: "gridline" }));
+    const t = svg("text", { x: pad.l - 8, y: y + 4, "text-anchor": "end", class: "axis-text" });
+    t.textContent = Math.round(v) + "°";
+    root.append(t);
+  }
+  for (const tk of timeTicks(t0, t1, W - pad.l - pad.r)) {
+    const t = svg("text", { x: xs(tk), y: H - 6, "text-anchor": "middle", class: "axis-text" });
+    t.textContent = new Date(tk).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    root.append(t);
+  }
+
+  // Stall band.
+  if (est && est.stall_started_at) {
+    const a = new Date(est.stall_started_at).getTime();
+    const b = est.stall_ended_at ? new Date(est.stall_ended_at).getTime() : pts[pts.length - 1]._t;
+    root.append(svg("rect", { x: xs(a), y: pad.t, width: Math.max(1, xs(b) - xs(a)), height: H - pad.t - pad.b, class: "stall-band" }));
+    const t = svg("text", { x: xs(a) + 4, y: pad.t + 12, class: "axis-text" });
+    t.textContent = "stall";
+    root.append(t);
+  }
+  // Predicted finish window.
+  if (showEta) {
+    const a = new Date(est.eta_early).getTime(), b = new Date(est.eta_late).getTime(), m = new Date(est.eta).getTime();
+    root.append(svg("rect", { x: xs(a), y: pad.t, width: Math.max(1, xs(b) - xs(a)), height: H - pad.t - pad.b, class: "eta-band" }));
+    root.append(svg("line", { x1: xs(m), x2: xs(m), y1: pad.t, y2: H - pad.b, class: "eta-mark" }));
+    const t = svg("text", { x: xs(m), y: pad.t + 12, "text-anchor": "middle", class: "axis-text" });
+    t.textContent = "est. done";
+    root.append(t);
+  }
+  if (cook) {
+    const y = ys(cook.target_f);
+    root.append(svg("line", { x1: pad.l, x2: W - pad.r, y1: y, y2: y, class: "line line-target" }));
+  }
+  root.append(svg("path", { d: linePath(pts, xs, ys, "setpoint_f"), class: "line line-set" }));
+  root.append(svg("path", { d: linePath(pts, xs, ys, "pit_f"), class: "line line-pit" }));
+  root.append(svg("path", { d: linePath(pts, xs, ys, "core_f"), class: "line line-meat" }));
+
+  // Spritz markers: an open dot on the meat line with a faint stem down.
+  const spritzes = (ui.past ? ui.past.spritzes : ui.state && ui.state.spritzes) || [];
+  for (const iso of spritzes) {
+    const ts = new Date(iso).getTime();
+    if (ts < t0 || ts > t1) continue;
+    const p = nearestPoint(pts, ts);
+    if (!p || p.core_f == null) continue;
+    const x = xs(ts), y = ys(p.core_f);
+    root.append(svg("line", { x1: x, x2: x, y1: y + 5, y2: H - pad.b, class: "spritz-stem" }));
+    const c = svg("circle", { cx: x, cy: y, r: 5, class: "spritz-mark" });
+    const title = svg("title", {});
+    title.textContent = "Spritz at " + fmtClock(iso);
+    c.append(title);
+    root.append(c);
+  }
+
+  // Direct end labels (nudged apart if they collide).
+  const last = pts[pts.length - 1];
+  const labels = [];
+  if (last.core_f != null) labels.push({ y: ys(last.core_f), text: `${fmtTemp(last.core_f)}° meat` });
+  if (last.pit_f != null) labels.push({ y: ys(last.pit_f), text: `${fmtTemp(last.pit_f)}° pit` });
+  labels.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < labels.length; i++) if (labels[i].y - labels[i - 1].y < 14) labels[i].y = labels[i - 1].y + 14;
+  const lx = xs(last._t) + 6;
+  for (const l of labels) {
+    const t = svg("text", { x: Math.min(lx, W - pad.r + 4), y: l.y + 4, class: "end-label" });
+    t.textContent = l.text;
+    root.append(t);
+  }
+
+  const cross = svg("line", { y1: pad.t, y2: H - pad.b, class: "crosshair", visibility: "hidden" });
+  const dm = svg("circle", { r: 4.5, class: "dot-meat", visibility: "hidden" });
+  const dp = svg("circle", { r: 4.5, class: "dot-pit", visibility: "hidden" });
+  root.append(cross, dm, dp);
+  charts.temp = { host, xs, ys, pts, pad, W, H, t0, t1, cross, dots: [[dm, "core_f"], [dp, "pit_f"]] };
+}
+
+function drawFanChart() {
+  const host = $("fan-chart");
+  const W = host.clientWidth, H = host.clientHeight;
+  const pad = { l: 44, r: 56, t: 8, b: 18 };
+  const pts = seriesForChart().map((p) => ({ ...p, _t: new Date(p.t).getTime() }));
+  const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" });
+  host.replaceChildren(root);
+  const tc = charts.temp;
+  if (W <= pad.l + pad.r || H <= pad.t + pad.b) { charts.fan = null; return; }
+  if (!tc || !pts.some((p) => p.fan_pct != null)) {
+    const t = svg("text", { x: W / 2, y: H / 2 + 4, "text-anchor": "middle", class: "empty" });
+    t.textContent = "No fan data (needs a Combustion Engine)";
+    root.append(t);
+    charts.fan = null;
+    return;
+  }
+  const xs = (t) => pad.l + (t - tc.t0) / (tc.t1 - tc.t0) * (W - pad.l - pad.r);
+  const ys = (v) => pad.t + (1 - v / 100) * (H - pad.t - pad.b);
+  for (const v of [0, 50, 100]) {
+    root.append(svg("line", { x1: pad.l, x2: W - pad.r, y1: ys(v), y2: ys(v), class: "gridline" }));
+    const t = svg("text", { x: pad.l - 8, y: ys(v) + 4, "text-anchor": "end", class: "axis-text" });
+    t.textContent = v + "%";
+    root.append(t);
+  }
+  const d = linePath(pts, xs, ys, "fan_pct");
+  const fanPts = pts.filter((p) => p.fan_pct != null);
+  if (fanPts.length > 1) {
+    const area = d + `L${xs(fanPts[fanPts.length - 1]._t).toFixed(1)},${ys(0)}L${xs(fanPts[0]._t).toFixed(1)},${ys(0)}Z`;
+    if (!d.slice(1).includes("M")) root.append(svg("path", { d: area, class: "area-fan" }));
+  }
+  root.append(svg("path", { d, class: "line line-fan" }));
+  const last = fanPts[fanPts.length - 1];
+  if (last) {
+    const t = svg("text", { x: Math.min(xs(last._t) + 6, W - pad.r + 4), y: ys(last.fan_pct) + 4, class: "end-label" });
+    t.textContent = `${Math.round(last.fan_pct)}%`;
+    root.append(t);
+  }
+  const cross = svg("line", { y1: pad.t, y2: H - pad.b, class: "crosshair", visibility: "hidden" });
+  const df = svg("circle", { r: 4.5, class: "dot-fan", visibility: "hidden" });
+  root.append(cross, df);
+  charts.fan = { host, xs, ys, pts, cross, dots: [[df, "fan_pct"]] };
+}
+
+function drawTable() {
+  const body = $("data-table").querySelector("tbody");
+  const pts = seriesForChart();
+  const rows = [];
+  const stride = Math.max(1, Math.floor(pts.length / 300));
+  for (let i = pts.length - 1; i >= 0; i -= stride) {
+    const p = pts[i];
+    const tr = el("tr");
+    tr.append(
+      el("td", {}, new Date(p.t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })),
+      el("td", { class: "num" }, p.core_f == null ? "–" : fmtTemp(p.core_f, 1) + deg()),
+      el("td", { class: "num" }, p.pit_f == null ? "–" : fmtTemp(p.pit_f, 1) + deg()),
+      el("td", { class: "num" }, p.setpoint_f == null ? "–" : fmtTemp(p.setpoint_f) + deg()),
+      el("td", { class: "num" }, p.fan_pct == null ? "–" : Math.round(p.fan_pct) + "%"),
+    );
+    rows.push(tr);
+  }
+  body.replaceChildren(...rows);
+}
+
+let drawPending = false;
+function drawCharts() {
+  if (drawPending) return;
+  drawPending = true;
+  requestAnimationFrame(() => {
+    drawPending = false;
+    drawTempChart();
+    drawFanChart();
+    if ($("data-table").closest("details").open) drawTable();
+  });
+}
+
+// Crosshair + one tooltip listing every series at the hovered time.
+function nearest(pts, t) {
+  let lo = 0, hi = pts.length - 1;
+  while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (pts[mid]._t < t) lo = mid; else hi = mid; }
+  return Math.abs(pts[lo]._t - t) < Math.abs(pts[hi]._t - t) ? pts[lo] : pts[hi];
+}
+
+function onHover(ev) {
+  const tc = charts.temp;
+  const tip = $("tooltip");
+  if (!tc) return;
+  const rect = ev.currentTarget.getBoundingClientRect();
+  const x = ev.clientX - rect.left;
+  const t = tc.t0 + (x - tc.pad.l) / (tc.W - tc.pad.l - tc.pad.r) * (tc.t1 - tc.t0);
+  if (t < tc.pts[0]._t - 60e3 || t > tc.pts[tc.pts.length - 1]._t + 60e3) { hideHover(); return; }
+  const p = nearest(tc.pts, t);
+  for (const c of [charts.temp, charts.fan]) {
+    if (!c) continue;
+    const cx = c.xs(p._t);
+    c.cross.setAttribute("x1", cx); c.cross.setAttribute("x2", cx); c.cross.setAttribute("visibility", "visible");
+    for (const [dot, key] of c.dots) {
+      if (p[key] == null) { dot.setAttribute("visibility", "hidden"); continue; }
+      dot.setAttribute("cx", cx); dot.setAttribute("cy", c.ys(p[key])); dot.setAttribute("visibility", "visible");
+    }
+  }
+  tip.replaceChildren(el("div", { class: "tt-time" }, new Date(p.t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })));
+  const row = (cls, name, val) => {
+    const r = el("div", { class: "tt-row" });
+    const n = el("span", { class: "tt-name" });
+    n.append(el("i", { class: "lk " + cls }), document.createTextNode(name));
+    r.append(n, el("b", {}, val));
+    tip.append(r);
+  };
+  if (p.core_f != null) row("lk-meat", "Meat", fmtTemp(p.core_f, 1) + deg());
+  if (p.pit_f != null) row("lk-pit", "Pit", fmtTemp(p.pit_f, 1) + deg());
+  if (p.setpoint_f != null) row("lk-set", "Set point", fmtTemp(p.setpoint_f) + deg());
+  if (p.fan_pct != null) row("lk-fan", "Fan", Math.round(p.fan_pct) + "%");
+  if (p.lid_open) tip.append(el("div", { class: "warn-text" }, "Lid open"));
+  const pt = new Date(p.t).getTime();
+  const sps = (ui.past ? ui.past.spritzes : ui.state && ui.state.spritzes) || [];
+  const near = sps.find((x) => Math.abs(new Date(x).getTime() - pt) <= 3 * 60e3);
+  if (near) tip.append(el("div", { class: "muted" }, "Spritz at " + fmtClock(near)));
+  tip.hidden = false;
+  const card = $("chart").closest(".card").getBoundingClientRect();
+  // Keep the tooltip inside the card: flip left of / above the cursor near
+  // the right or bottom edge.
+  let left = ev.clientX - card.left + 14;
+  if (left + tip.offsetWidth > card.width - 8) left = ev.clientX - card.left - tip.offsetWidth - 14;
+  let top = ev.clientY - card.top + 14;
+  if (top + tip.offsetHeight > card.height - 8) top = ev.clientY - card.top - tip.offsetHeight - 14;
+  tip.style.left = Math.max(8, left) + "px";
+  tip.style.top = Math.max(8, top) + "px";
+}
+function hideHover() {
+  $("tooltip").hidden = true;
+  for (const c of [charts.temp, charts.fan]) {
+    if (!c) continue;
+    c.cross.setAttribute("visibility", "hidden");
+    for (const [dot] of c.dots) dot.setAttribute("visibility", "hidden");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// History & model tables
+
+async function loadHistory() {
+  const cooks = await api("GET", "/api/cooks");
+  const body = $("history-body");
+  if (!cooks.length) {
+    body.replaceChildren(el("tr", {}, null));
+    body.firstChild.append(el("td", { colspan: 9, class: "muted" }, "No finished cooks yet. Your history appears here and trains the model."));
+    return;
+  }
+  body.replaceChildren(...cooks.map((c) => {
+    const tr = el("tr", { tabindex: 0 });
+    const avgPit = c.analysis ? fmtTemp(c.analysis.avg_pit_f) + deg() : "–";
+    const err = c.plan_err_pct == null ? "–" : `${c.plan_err_pct > 0 ? "+" : ""}${c.plan_err_pct.toFixed(0)}%`;
+    const status = c.status === "discarded" ? "Discarded" : c.target_reached_at ? (c.source === "sim" ? "Simulated" : "Learned") : "Not finished";
+    const del = el("button", { class: "btn btn-ghost", type: "button", "aria-label": "Delete cook" }, "Delete");
+    del.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      if (!confirm(`Delete "${c.name}" and its data? The model will retrain without it.`)) return;
+      try {
+        await api("DELETE", `/api/cooks/${c.id}`);
+        await Promise.all([loadHistory(), loadMeats()]);
+      } catch (err) { alert("Couldn't delete the cook: " + err.message); }
+    });
+    const tdDel = el("td"); tdDel.append(del);
+    tr.append(
+      el("td", {}, fmtDate(c.started_at)),
+      el("td", {}, c.name),
+      el("td", {}, meatName(c.meat)),
+      el("td", { class: "num" }, `${c.weight_lb} lb`),
+      el("td", { class: "num" }, avgPit),
+      el("td", { class: "num" }, c.actual_s == null ? "–" : fmtDur(c.actual_s)),
+      el("td", { class: "num" }, err),
+      el("td", {}, status),
+      tdDel,
+    );
+    const open = () => viewPast(c.id);
+    tr.addEventListener("click", open);
+    tr.addEventListener("keydown", (ev) => { if (ev.key === "Enter") open(); });
+    return tr;
+  }));
+}
+
+async function loadMeats() {
+  ui.meats = await api("GET", "/api/meats");
+  const sel = $("f-meat");
+  if (!sel.options.length) {
+    sel.replaceChildren(...ui.meats.map((m) => el("option", { value: m.id }, m.name)));
+    applyMeatDefaults();
+  }
+}
+
+async function viewPast(id) {
+  let d;
+  try { d = await api("GET", `/api/cooks/${id}`); } catch (err) { alert("Couldn't open that cook: " + err.message); return; }
+  d.readings = d.readings || [];
+  d.predictions = d.predictions || [];
+  d.spritzes = d.spritzes || [];
+  ui.past = d;
+  $("viewing-past").hidden = false;
+  $("past-name").textContent = `${d.cook.name} (${fmtDate(d.cook.started_at)})`;
+  renderSide();
+  drawCharts();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+$("back-live").addEventListener("click", () => {
+  ui.past = null;
+  $("viewing-past").hidden = true;
+  renderSide();
+  drawCharts();
+});
+
+// ---------------------------------------------------------------------------
+// Start form
+
+function applyMeatDefaults() {
+  const m = ui.meats.find((x) => x.id === $("f-meat").value);
+  if (!m) return;
+  $("f-weight").value = m.default_weight_lb;
+  $("f-target").value = Math.round(toUnit(m.target_f));
+  $("f-pit").value = Math.round(toUnit(m.pit_f));
+  updatePlan();
+}
+
+function formRequest() {
+  return {
+    meat: $("f-meat").value,
+    weight_lb: parseFloat($("f-weight").value),
+    target_f: fromUnit(parseFloat($("f-target").value)),
+    pit_f: fromUnit(parseFloat($("f-pit").value)),
+    probe_serial: $("f-probe").value,
+    name: $("f-name").value,
+  };
+}
+
+let planTimer = null;
+function updatePlan() {
+  clearTimeout(planTimer);
+  planTimer = setTimeout(async () => {
+    const box = $("plan-box");
+    try {
+      const e = await api("POST", "/api/plan", formRequest());
+      box.replaceChildren();
+      box.append(document.createTextNode("Estimated cook: "), el("strong", {}, fmtDur(e.remaining_s)));
+      box.append(el("br"), document.createTextNode(`Likely ${fmtDur(e.p10_s)} to ${fmtDur(e.p90_s)}. If you start now, done around ${fmtClock(e.eta)}.`));
+      if (e.stall_expected_min > 0) box.append(el("br"), document.createTextNode(`Includes about ${fmtDur(e.stall_expected_min * 60)} of stall.`));
+      for (const w of e.warnings || []) box.append(el("br"), el("span", { class: "warn-text" }, w));
+    } catch (err) {
+      box.textContent = err.message;
+    }
+  }, 200);
+}
+
+$("f-meat").addEventListener("change", applyMeatDefaults);
+for (const id of ["f-weight", "f-target", "f-pit"]) $(id).addEventListener("input", updatePlan);
+
+$("start-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("start-err").textContent = "";
+  try {
+    await api("POST", "/api/cooks", formRequest());
+    ui.series = [];
+    $("f-name").value = "";
+    await refresh();
+  } catch (err) {
+    $("start-err").textContent = err.message;
+  }
+});
+
+let undoTimer = null;
+$("btn-spritz").addEventListener("click", async () => {
+  const b = $("btn-spritz");
+  b.disabled = true;
+  try {
+    const before = ((ui.state && ui.state.spritzes) || []).length;
+    await api("POST", "/api/cook/spritz");
+    await refresh();
+    const sp = (ui.state && ui.state.spritzes) || [];
+    const added = sp.length > before;
+    // A tap within 2 minutes of the last spritz is treated as a double tap.
+    $("spritz-msg").textContent = added ? "Spritz added at" : "Already added a spritz at";
+    $("spritz-time").textContent = sp.length ? fmtClock(sp[sp.length - 1]) : "";
+    $("spritz-undo").hidden = false;
+    if (added || !undoTimer) {
+      clearTimeout(undoTimer);
+      undoTimer = setTimeout(() => { $("spritz-undo").hidden = true; undoTimer = null; }, 15000);
+    }
+  } catch (err) { alert(err.message); } finally { b.disabled = false; }
+});
+$("btn-undo-spritz").addEventListener("click", async () => {
+  clearTimeout(undoTimer);
+  undoTimer = null;
+  $("spritz-undo").hidden = true;
+  try { await api("DELETE", "/api/cook/spritz"); await refresh(); } catch (err) { alert(err.message); }
+});
+$("btn-wrap").addEventListener("click", async () => {
+  try { await api("POST", "/api/cook/wrap"); await refresh(); } catch (err) { alert(err.message); }
+});
+$("btn-finish").addEventListener("click", async () => {
+  const s = ui.state;
+  const msg = s.cook && s.cook.target_reached_at
+    ? "Finish this cook? It will be saved and used to improve future estimates."
+    : "The target temperature hasn't been reached. Finish anyway? (It will be saved but won't train the model.)";
+  if (!confirm(msg)) return;
+  try { await api("POST", "/api/cook/finish", { discard: false }); await afterFinish(); } catch (err) { alert(err.message); }
+});
+$("btn-discard").addEventListener("click", async () => {
+  if (!confirm("Discard this cook? It is kept in history but never used for learning.")) return;
+  try { await api("POST", "/api/cook/finish", { discard: true }); await afterFinish(); } catch (err) { alert(err.message); }
+});
+$("btn-retrain").addEventListener("click", async () => {
+  const b = $("btn-retrain");
+  b.disabled = true;
+  try { await api("POST", "/api/model/retrain"); await loadMeats(); }
+  catch (err) { alert("Retraining failed: " + err.message); }
+  finally { b.disabled = false; }
+});
+async function afterFinish() {
+  ui.series = [];
+  await Promise.all([refresh(), loadHistory(), loadMeats()]);
+}
+
+// ---------------------------------------------------------------------------
+// Units
+
+function setUnit(u, rerender = true) {
+  // Convert what's typed in the form (keeping the user's own values).
+  const inF = {};
+  for (const id of ["f-target", "f-pit"]) {
+    const v = parseFloat($(id).value);
+    if (Number.isFinite(v)) inF[id] = fromUnit(v); // in the old unit
+  }
+  ui.unit = u;
+  localStorage.setItem("mise.unit", u);
+  $("unit-f").classList.toggle("on", u === "F");
+  $("unit-c").classList.toggle("on", u === "C");
+  for (const n of document.querySelectorAll(".u-deg")) n.textContent = deg();
+  for (const [id, f] of Object.entries(inF)) $(id).value = Math.round(toUnit(f));
+  if (!rerender) return;
+  renderTiles(); renderSide(); drawCharts(); loadHistory().catch(() => {});
+}
+$("unit-f").addEventListener("click", () => setUnit("F"));
+$("unit-c").addEventListener("click", () => setUnit("C"));
+
+// ---------------------------------------------------------------------------
+// Live updates
+
+async function refresh() {
+  const [state, series] = await Promise.all([api("GET", "/api/state"), api("GET", "/api/series")]);
+  ui.state = state;
+  ui.series = series || [];
+  renderTiles(); renderSide(); drawCharts();
+}
+
+let es = null;
+let reconnectTimer = null;
+function connect() {
+  if (es) es.close();
+  es = new EventSource("/api/events");
+  let hadCook = null;
+  es.addEventListener("state", (ev) => {
+    const s = JSON.parse(ev.data);
+    const cookId = s.cook ? s.cook.id : 0;
+    if (hadCook !== null && hadCook !== cookId) { refresh(); loadHistory(); loadMeats(); }
+    hadCook = cookId;
+    ui.state = s;
+    renderTiles(); renderSide();
+    if (!ui.past) drawCharts();
+  });
+  es.addEventListener("point", (ev) => {
+    const p = JSON.parse(ev.data);
+    // Skip a point already in the series (it can arrive while refresh() is
+    // fetching the same data after a reconnect).
+    const last = ui.series[ui.series.length - 1];
+    if (last && new Date(p.t).getTime() <= new Date(last.t).getTime()) return;
+    ui.series.push(p);
+    if (!ui.state || !ui.state.cook) {
+      const cut = Date.now() - 3 * 3600e3;
+      while (ui.series.length && new Date(ui.series[0].t).getTime() < cut && ui.state && ui.state.source !== "sim") ui.series.shift();
+    }
+  });
+  es.onerror = () => {
+    $("conn").className = "pill pill-off";
+    if (es.readyState === EventSource.CLOSED) {
+      // The browser gave up (e.g. the server returned an error): retry ourselves.
+      $("conn-text").textContent = "Disconnected; retrying…";
+      clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(connect, 5000);
+    } else {
+      $("conn-text").textContent = "Reconnecting to server…";
+    }
+  };
+  es.onopen = () => refresh().catch(() => {});
+}
+
+for (const id of ["chart", "fan-chart"]) {
+  $(id).addEventListener("pointermove", onHover);
+  $(id).addEventListener("pointerleave", hideHover);
+}
+$("data-table").closest("details").addEventListener("toggle", drawTable);
+new ResizeObserver(() => drawCharts()).observe($("chart"));
+
+// Full-screen chart: the browser's fullscreen where available, else (e.g.
+// iPhone Safari) the card fills the window. Esc or the button exits.
+function setExpanded(on) {
+  const card = $("chart-card");
+  if (card.classList.contains("expanded") === on) return;
+  card.classList.toggle("expanded", on);
+  document.body.classList.toggle("chart-open", on);
+  const b = $("btn-expand");
+  b.setAttribute("aria-pressed", String(on));
+  $("expand-label").textContent = on ? "Exit full screen" : "Full screen";
+  $("tooltip").hidden = true;
+  if (on && card.requestFullscreen && !document.fullscreenElement) {
+    card.requestFullscreen().catch(() => {}); // overlay still works if refused
+  } else if (!on && document.fullscreenElement) {
+    document.exitFullscreen().catch(() => {});
+  }
+}
+$("btn-expand").addEventListener("click", () => setExpanded(!$("chart-card").classList.contains("expanded")));
+document.addEventListener("fullscreenchange", () => { if (!document.fullscreenElement) setExpanded(false); });
+document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") setExpanded(false); });
+
+(async function init() {
+  setUnit(ui.unit, false);
+  try {
+    await loadMeats();
+    await Promise.all([refresh(), loadHistory()]);
+  } catch (err) {
+    $("conn").className = "pill pill-off";
+    $("conn-text").textContent = "Can't reach the server";
+    console.error(err);
+  }
+  connect(); // keeps retrying, and refreshes once connected
+})();
