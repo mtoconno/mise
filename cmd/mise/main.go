@@ -2,6 +2,8 @@
 //
 //	mise [serve]   run the web dashboard (default)
 //	mise bridge    read Bluetooth locally and forward readings to a remote mise server
+//	mise import    load cooks exported from a mise dashboard (Export button)
+//	mise retrain   relearn the model from the cook history (it also happens on its own)
 package main
 
 import (
@@ -80,8 +82,12 @@ func main() {
 		err = health()
 	case "calibrate":
 		err = calibrate(ctx, args)
+	case "import":
+		err = importCooks(ctx, args, os.Stdout)
+	case "retrain":
+		err = retrain(ctx, args, os.Stdout, log)
 	default:
-		err = fmt.Errorf("unknown command %q (want serve, bridge, health or calibrate)", cmd)
+		err = fmt.Errorf("unknown command %q (want serve, bridge, health, calibrate, import or retrain)", cmd)
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Error("fatal", "err", err)

@@ -480,3 +480,65 @@ func TestEstimateHistoryForTheChart(t *testing.T) {
 		t.Errorf("%d snapshots left after the cook ended", got)
 	}
 }
+
+// The Combustion prediction is recorded and shown beside mise's estimate
+// but has no say in it: the same cook with and without one gives the same
+// estimate.
+func TestDevicePredictionIsSeparate(t *testing.T) {
+	run := func(withDevice bool) (*Manager, func()) {
+		clk := &fakeClock{now: time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)}
+		m, st := newTestManager(t, clk)
+		core := 40.0
+		feed := func(minutes int) {
+			for i := 0; i < minutes*4; i++ {
+				clk.Advance(15 * time.Second)
+				core += (250 - core) / 150 * 0.25
+				r := probe("AAAA0001", 1, core, 250)
+				if withDevice {
+					r.Probe.Prediction = &telemetry.Prediction{State: "predicting", Seconds: 600, SetPointF: 203}
+				}
+				r.Time = clk.Now()
+				m.Ingest(r)
+			}
+		}
+		feed(1)
+		if _, err := m.StartCook(context.Background(), StartRequest{Meat: "pork_shoulder", WeightLb: 8, TargetF: 203}); err != nil {
+			t.Fatal(err)
+		}
+		feed(30)
+		return m, func() { st.Close() }
+	}
+	plain, done1 := run(false)
+	defer done1()
+	dev, done2 := run(true)
+	defer done2()
+
+	a, b := plain.State(), dev.State()
+	if a.Estimate == nil || b.Estimate == nil || a.Estimate.RemainingS != b.Estimate.RemainingS {
+		t.Fatalf("the Combustion prediction changed mise's estimate: %v vs %v", a.Estimate, b.Estimate)
+	}
+	if a.Device != nil {
+		t.Errorf("no Combustion prediction, but got %+v", a.Device)
+	}
+	if d := b.Device; d == nil || d.RemainingS == nil || *d.RemainingS != 600 || d.SetPointF != 203 || d.State != "predicting" {
+		t.Errorf("Combustion prediction in the state: %+v", d)
+	}
+	ps := dev.Predictions()
+	if len(ps) == 0 {
+		t.Fatal("no snapshots")
+	}
+	last := ps[len(ps)-1]
+	if last.DeviceRemainingS == nil || *last.DeviceRemainingS != 600 || last.DeviceSetPointF == nil || *last.DeviceSetPointF != 203 {
+		t.Errorf("Combustion prediction not recorded: %+v", last)
+	}
+	// Recorded in every phase, the stall included (it used to be dropped
+	// until the stall was over).
+	if last.Phase == "" || last.RemainingS == *last.DeviceRemainingS {
+		t.Errorf("snapshot %+v", last)
+	}
+	for _, p := range plain.Predictions() {
+		if p.DeviceRemainingS != nil {
+			t.Fatalf("a Combustion prediction appeared from nowhere: %+v", p)
+		}
+	}
+}

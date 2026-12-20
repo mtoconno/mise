@@ -641,14 +641,7 @@ func (m *Manager) maybeEstimateLocked(now time.Time) {
 	if cur.SetpointF != nil {
 		in.PitSetpointF = *cur.SetpointF
 	}
-	// The Combustion prediction of the probe that drives the estimate.
-	if lp := m.drivingProbeLocked(now); lp != nil && lp.P.Prediction != nil {
-		pr := lp.P.Prediction
-		in.Device = &estimator.DevicePrediction{
-			Seconds: pr.Seconds, SetPointF: pr.SetPointF, Predicting: pr.State == "predicting",
-		}
-	}
-	e := estimator.Run(in)
+	e := estimator.Run(in) // mise's own estimate: the Combustion prediction is not an input
 	if !m.shownAt.IsZero() {
 		e = estimator.Steady(m.shown, m.shownAt, e, now)
 	}
@@ -675,7 +668,15 @@ func (m *Manager) maybeEstimateLocked(now time.Time) {
 		pr := store.Prediction{
 			T: now, CoreF: *cur.MeatF, Progress: e.Progress, Phase: e.Phase,
 			RemainingS: e.RemainingS, P10S: e.P10S, P90S: e.P90S,
-			ModelRemainingS: e.ModelRemainingS, DeviceRemainingS: e.DeviceRemainingS,
+			ModelRemainingS: e.ModelRemainingS,
+		}
+		// Recorded beside mise's, in every phase, for comparison only.
+		if d := m.deviceLocked(now); d != nil {
+			pr.DeviceState = d.State
+			if d.RemainingS != nil {
+				rs, sp := *d.RemainingS, d.SetPointF
+				pr.DeviceRemainingS, pr.DeviceSetPointF = &rs, &sp
+			}
 		}
 		if err := m.st.AddPrediction(context.Background(), c.ID, pr); err != nil {
 			m.log.Error("store prediction", "err", err)
@@ -687,6 +688,36 @@ func (m *Manager) maybeEstimateLocked(now time.Time) {
 
 // ---------------------------------------------------------------------------
 // State and events
+
+// DeviceView is the Combustion probe's own prediction for the probe driving
+// the cook. It is shown and recorded beside mise's estimate and never used
+// in it.
+type DeviceView struct {
+	State      string     `json:"state"`                 // predicting, warming, ...
+	RemainingS *float64   `json:"remaining_s,omitempty"` // while predicting
+	ETA        *time.Time `json:"eta,omitempty"`
+	SetPointF  float64    `json:"set_point_f"` // the core temperature it counts down to
+}
+
+// deviceLocked returns the driving probe's prediction, if it is making one
+// (or has a state worth showing) and was heard recently.
+func (m *Manager) deviceLocked(now time.Time) *DeviceView {
+	lp := m.drivingProbeLocked(now)
+	if lp == nil || lp.P.Prediction == nil || now.Sub(lp.Seen) > freshFor {
+		return nil
+	}
+	pr := lp.P.Prediction
+	if pr.State == "" || pr.State == "not_inserted" {
+		return nil
+	}
+	d := &DeviceView{State: pr.State, SetPointF: pr.SetPointF}
+	if pr.State == "predicting" && pr.Seconds > 0 {
+		rs := float64(pr.Seconds)
+		eta := now.Add(time.Duration(pr.Seconds) * time.Second)
+		d.RemainingS, d.ETA = &rs, &eta
+	}
+	return d
+}
 
 // ProbeOption is a probe the start form can offer.
 type ProbeOption struct {
@@ -750,6 +781,7 @@ type State struct {
 	Cook        *store.Cook         `json:"cook,omitempty"`
 	ElapsedS    float64             `json:"elapsed_s"`
 	Estimate    *estimator.Estimate `json:"estimate,omitempty"`
+	Device      *DeviceView         `json:"combustion,omitempty"` // the probe's own prediction
 	Spritzes    []time.Time         `json:"spritzes"`
 	Params      *estimator.Params   `json:"params,omitempty"`
 }
@@ -805,6 +837,7 @@ func (m *Manager) State() State {
 			e := *m.estimate
 			s.Estimate = &e
 		}
+		s.Device = m.deviceLocked(now)
 		p := m.paramsFor(c.Meat)
 		s.Params = &p
 	}
@@ -1213,12 +1246,8 @@ func (m *Manager) learnInputs(ctx context.Context, cooks []store.Cook) ([]estima
 		if err != nil {
 			return nil, err
 		}
-		h := estimator.CookHistory{Meat: c.Meat, WeightLb: c.WeightLb, TargetReachedAt: *c.TargetReachedAt}
-		for _, p := range preds {
-			h.Predictions = append(h.Predictions, estimator.PredictionRecord{
-				T: p.T, ModelRemainingS: p.ModelRemainingS, DeviceRemainingS: p.DeviceRemainingS,
-			})
-		}
+		h := estimator.CookHistory{Meat: c.Meat, WeightLb: c.WeightLb, TargetReachedAt: *c.TargetReachedAt,
+			Predictions: store.Records(preds)}
 		inputs = append(inputs, estimator.LearnInput{Analysis: *c.Analysis, History: h})
 	}
 	return inputs, nil

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/mtoconno/mise/internal/cook"
+	"github.com/mtoconno/mise/internal/estimator"
 	"github.com/mtoconno/mise/internal/store"
 	"github.com/mtoconno/mise/internal/telemetry"
 )
@@ -66,6 +67,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/cooks", s.startCook)
 	mux.HandleFunc("GET /api/cooks", s.listCooks)
 	mux.HandleFunc("GET /api/cooks/{id}", s.getCook)
+	mux.HandleFunc("GET /api/cooks/{id}/export.csv", s.exportCook)
 	mux.HandleFunc("PATCH /api/cooks/{id}", s.patchCook)
 	mux.HandleFunc("DELETE /api/cooks/{id}", s.deleteCook)
 	mux.HandleFunc("POST /api/cook/wrap", s.wrap)
@@ -73,7 +75,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/cook/spritz", s.spritz)
 	mux.HandleFunc("DELETE /api/cook/spritz", s.undoSpritz)
 	mux.HandleFunc("POST /api/cook/finish", s.finish)
-	mux.HandleFunc("POST /api/model/retrain", s.retrain)
 
 	mux.HandleFunc("POST /api/ingest", s.ingest)
 
@@ -202,6 +203,26 @@ type cookSummary struct {
 	store.Cook
 	ActualS    *float64 `json:"actual_s,omitempty"`
 	PlanErrPct *float64 `json:"plan_err_pct,omitempty"`
+	// Accuracy scores mise's and the Combustion probe's live predictions
+	// against when the cook actually finished (finished cooks only).
+	Accuracy *estimator.Accuracy `json:"accuracy,omitempty"`
+}
+
+// summariseScored is summarise plus the live-prediction scorecard, from the
+// cook's recorded predictions (preds may be nil: they are then loaded).
+func (s *Server) summariseScored(ctx context.Context, c store.Cook, preds []store.Prediction) (cookSummary, error) {
+	cs := summarise(c)
+	if c.TargetReachedAt == nil {
+		return cs, nil
+	}
+	if preds == nil {
+		var err error
+		if preds, err = s.Store.Predictions(ctx, c.ID); err != nil {
+			return cs, err
+		}
+	}
+	cs.Accuracy = estimator.ScoreCook(store.Records(preds), *c.TargetReachedAt)
+	return cs, nil
 }
 
 func summarise(c store.Cook) cookSummary {
@@ -225,7 +246,12 @@ func (s *Server) listCooks(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]cookSummary, 0, len(cooks))
 	for _, c := range cooks {
-		out = append(out, summarise(c))
+		cs, err := s.summariseScored(r.Context(), c, nil)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		out = append(out, cs)
 	}
 	writeJSON(w, out)
 }
@@ -269,7 +295,12 @@ func (s *Server) getCook(w http.ResponseWriter, r *http.Request) {
 	if sp == nil {
 		sp = []time.Time{}
 	}
-	writeJSON(w, map[string]any{"cook": summarise(*c), "readings": rs, "predictions": ps, "spritzes": sp})
+	cs, err := s.summariseScored(r.Context(), *c, ps)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, map[string]any{"cook": cs, "readings": rs, "predictions": ps, "spritzes": sp})
 }
 
 func (s *Server) patchCook(w http.ResponseWriter, r *http.Request) {
@@ -362,16 +393,6 @@ func (s *Server) finish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, summarise(*c))
-}
-
-func (s *Server) retrain(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
-	defer cancel()
-	if err := s.M.RetrainAll(ctx); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
-		return
-	}
-	writeJSON(w, s.M.Meats())
 }
 
 // ingest accepts readings from a remote Bluetooth bridge (`mise bridge`).

@@ -15,12 +15,13 @@
 //     against the pit-to-meat temperature gap to get a posterior estimate of
 //     tau (regularised toward the prior), and the stall is detected from the
 //     data. A Monte Carlo pass over the remaining uncertainty yields a median
-//     and a 10-90% range, optionally blended with the Combustion probe's own
-//     on-device prediction.
+//     and a 10-90% range. The Combustion probe's own prediction is never
+//     used: it is recorded beside mise's for comparison (see accuracy.go).
 //
 //  3. Learning. Every completed cook is refitted after the fact; the per-meat
-//     coefficient k, the stall length and the trust given to the probe's own
-//     prediction are re-estimated from the cook history (see learn.go).
+//     coefficient k, the stall length and mise's own systematic error in each
+//     phase (its self-correction) are re-estimated from the cook history
+//     (see learn.go).
 package estimator
 
 import (
@@ -169,9 +170,6 @@ type Params struct {
 	KLogSD       float64 `json:"k_log_sd"`
 	StallMinutes float64 `json:"stall_minutes"`
 	StallLogSD   float64 `json:"stall_log_sd"`
-	// DeviceWeight is how much the Combustion probe's own prediction is
-	// trusted when blending (0..1, in log-time space).
-	DeviceWeight float64 `json:"device_weight"`
 	// Gamma is how much heating slows per degree F as the meat warms
 	// (evaporative cooling grows with surface temperature).
 	Gamma float64 `json:"gamma"`
@@ -187,7 +185,20 @@ type Params struct {
 	// CarryoverC is the learned carryover coefficient (see carryover.go);
 	// 0 means the preset's.
 	CarryoverC float64 `json:"carryover_c,omitempty"`
-	NCooks     int     `json:"n_cooks"`
+	// Calib is the learned self-correction per phase (heating, stall,
+	// post_stall): the factor mise's remaining time is multiplied by,
+	// measured from how far off its own estimates ran in past cooks.
+	// Missing phases mean 1.
+	Calib  map[string]float64 `json:"calib,omitempty"`
+	NCooks int                `json:"n_cooks"`
+}
+
+// Calibration is the self-correction for a phase (1 if none is learned).
+func (p Params) Calibration(phase string) float64 {
+	if f, ok := p.Calib[phase]; ok && f > 0 {
+		return f
+	}
+	return 1
 }
 
 // PostStall is PostStallFactor with the unset value treated as 1.
@@ -206,18 +217,15 @@ const (
 
 // DefaultParams returns the un-learned parameters for a preset.
 func DefaultParams(p Preset) Params {
-	dw, gamma := 0.5, 0.003
+	gamma := 0.003
 	if p.Stall {
 		gamma = 0.007
-		// The on-probe prediction does not anticipate the stall well.
-		dw = 0.3
 	}
 	return Params{
 		KMinutes:      p.KMinutes,
 		KLogSD:        defaultKLogSD,
 		StallMinutes:  p.StallMinutes,
 		StallLogSD:    defaultStallLogSD,
-		DeviceWeight:  dw,
 		Gamma:         gamma,
 		SpritzMinutes: defaultSpritzMinutes,
 

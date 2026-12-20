@@ -6,11 +6,20 @@ import (
 	"time"
 )
 
-// PredictionRecord is a prediction snapshot taken during a past cook.
+// PredictionRecord is a prediction snapshot taken during a past cook: mise's
+// estimate (shown, and the uncorrected model behind it) and, recorded
+// separately, the Combustion probe's own.
 type PredictionRecord struct {
-	T                time.Time
-	ModelRemainingS  float64
+	T               time.Time
+	Phase           string
+	Progress        float64
+	CoreF           float64
+	RemainingS      float64 // what mise showed
+	ModelRemainingS float64 // mise's model before self-correction
+	// The Combustion prediction, and the core temperature it was counting
+	// down to (nil on rows saved before it was recorded).
 	DeviceRemainingS *float64
+	DeviceSetPointF  *float64
 }
 
 // CookHistory is a completed cook, as used for learning.
@@ -282,40 +291,7 @@ func Learn(meat string, cooks []LearnInput, prior Params) Params {
 		out.StallLogSD = clamp(math.Sqrt(v/(n0+sw)), 0.1, 0.8)
 	}
 
-	// How much to trust the probe's own prediction: inverse-MSE weighting of
-	// log errors against the actual remaining time.
-	// Each cook yields one observed weight (snapshots within a cook are
-	// highly correlated); the result is shrunk toward the default with three
-	// pseudo-cooks and recency-weighted like the other parameters.
-	var wNum, wDen float64
-	for i, c := range cooks {
-		end := c.History.TargetReachedAt
-		var mseM, mseD float64
-		var n int
-		for _, pr := range c.History.Predictions {
-			if pr.DeviceRemainingS == nil || pr.ModelRemainingS <= 0 || *pr.DeviceRemainingS <= 0 {
-				continue
-			}
-			actual := end.Sub(pr.T).Seconds()
-			if actual < 600 {
-				continue
-			}
-			em := math.Log(pr.ModelRemainingS / actual)
-			ed := math.Log(*pr.DeviceRemainingS / actual)
-			mseM += em * em
-			mseD += ed * ed
-			n++
-		}
-		if n < 10 || mseM+mseD == 0 {
-			continue
-		}
-		rw := math.Pow(0.5, float64(i)/20)
-		wNum += rw * mseM / (mseM + mseD)
-		wDen += rw
-	}
-	if wDen > 0 {
-		out.DeviceWeight = clamp((3*def.DeviceWeight+wNum)/(3+wDen), 0.05, 0.9)
-	}
+	out.Calib = learnCalibration(cooks)
 	// Spritzing habit and cost.
 	var costSum, costN float64
 	var spritzed int

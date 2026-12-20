@@ -23,7 +23,10 @@
 <main>
   <div id="viewing-past" class="banner" hidden>
     <span>Viewing a past cook: <strong id="past-name"></strong></span>
-    <button id="back-live" class="btn btn-ghost" type="button">Back to live</button>
+    <span class="banner-actions">
+      <a id="past-export" class="btn btn-ghost" href="#" download title="Download this cook's readings and predictions as a CSV file">Export CSV</a>
+      <button id="back-live" class="btn btn-ghost" type="button">Back to live</button>
+    </span>
   </div>
 
   <section class="tiles" aria-label="Current readings">
@@ -55,6 +58,7 @@
       <div class="tile-value hero" id="remain-val">--</div>
       <div class="tile-sub"><span id="eta-line">Start a cook to get an estimate</span></div>
       <div class="tile-sub muted" id="range-line"></div>
+      <div class="tile-sub muted" id="device-line" hidden></div>
     </article>
   </section>
 
@@ -75,19 +79,18 @@
       <div class="card-head">
         <h2 id="chart-title">Temperatures</h2>
         <div class="head-right">
-        <div class="legend" aria-hidden="true">
-          <span><i class="lk lk-meat"></i>Meat</span>
-          <span><i class="lk lk-pit"></i>Pit</span>
-          <span><i class="lk lk-set"></i>Set point</span>
-          <span><i class="lk lk-target"></i>Target</span>
-          <span id="lk-pull-item" hidden><i class="lk lk-pull"></i>Pull</span>
-          <span id="lk-trend-item" hidden><i class="lk lk-trend"></i>Est. done</span>
-          <span><i class="lk-spritz"></i>Spritz</span>
+        <div class="legend" role="group" aria-label="Show or hide lines on the chart">
+          <button type="button" class="lg" data-series="meat" aria-pressed="true"><i class="lk lk-meat"></i>Meat</button>
+          <button type="button" class="lg" data-series="pit" aria-pressed="true"><i class="lk lk-pit"></i>Pit</button>
+          <button type="button" class="lg" data-series="set" aria-pressed="true"><i class="lk lk-set"></i>Set point</button>
+          <button type="button" class="lg" data-series="target" aria-pressed="true"><i class="lk lk-target"></i>Target</button>
+          <button type="button" class="lg" data-series="pull" aria-pressed="true" id="lk-pull-item" hidden><i class="lk lk-pull"></i>Pull</button>
+          <button type="button" class="lg" data-series="trend" aria-pressed="true" id="lk-trend-item" hidden
+            title="How mise's estimated finish time moved over the cook (right-hand axis)"><i class="lk lk-trend"></i>Est. done</button>
+          <button type="button" class="lg" data-series="device" aria-pressed="true" id="lk-device-item" hidden
+            title="How the Combustion probe's own estimated finish time moved (right-hand axis)"><i class="lk lk-device"></i>Combustion</button>
+          <button type="button" class="lg" data-series="spritz" aria-pressed="true"><i class="lk-spritz"></i>Spritz</button>
         </div>
-        <button id="btn-trend" class="btn btn-small btn-toggle" type="button" aria-pressed="true" title="Show how the estimated finish time has moved over the cook">
-          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3 L7 8 L10 6.5 L14 13"/></svg>
-          <span>Est. done</span>
-        </button>
         <button id="btn-expand" class="btn btn-small" type="button" aria-pressed="false">
           <svg class="ico ico-expand" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg>
           <svg class="ico ico-collapse" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2v4H2M14 6h-4V2M10 14v-4h4M2 10h4v4"/></svg>
@@ -161,6 +164,15 @@
         </div>
       </section>
 
+      <section class="card" id="acc-card" hidden aria-labelledby="acc-title">
+        <h2 id="acc-title">Prediction accuracy</h2>
+        <table class="acc">
+          <thead><tr><th scope="col"><span class="visually-hidden">Phase</span></th><th scope="col" class="num">mise</th><th scope="col" class="num">Combustion</th></tr></thead>
+          <tbody id="acc-body"></tbody>
+        </table>
+        <p class="hint" id="acc-hint"></p>
+      </section>
+
       <section class="card" id="model-card" hidden aria-labelledby="model-title">
         <h2 id="model-title">Estimate Confidence</h2>
         <dl class="facts" id="model-facts"></dl>
@@ -172,12 +184,11 @@
   <section class="card" aria-labelledby="hist-title">
     <div class="card-head">
       <h2 id="hist-title">Past cooks</h2>
-      <button id="btn-retrain" class="btn btn-ghost" type="button">Retrain model</button>
     </div>
     <div class="table-scroll">
       <table class="history">
-        <thead><tr><th>Date</th><th>Cook</th><th>Meat</th><th class="num">Weight</th><th class="num">Avg pit</th><th class="num">Time to target</th><th class="num">Plan error</th><th>Status</th><th></th></tr></thead>
-        <tbody id="history-body"><tr><td colspan="9" class="muted">No cooks yet.</td></tr></tbody>
+        <thead><tr><th>Date</th><th>Cook</th><th>Meat</th><th class="num">Weight</th><th class="num">Avg pit</th><th class="num">Time to target</th><th class="num">Plan error</th><th class="num" title="mise's live estimate: average miss in the time left">mise error</th><th class="num" title="The Combustion probe's own prediction: average miss in the time left">Combustion error</th><th>Status</th><th colspan="2"><span class="visually-hidden">Actions</span></th></tr></thead>
+        <tbody id="history-body"><tr><td colspan="12" class="muted">No cooks yet.</td></tr></tbody>
       </table>
     </div>
   </section>

@@ -30,11 +30,12 @@ Add `MISE_LEARN_FROM_SIM=true` when you want simulated cooks to train the model
 
 | Path | Responsibility |
 |---|---|
-| `cmd/mise/main.go` | Entry point, env config, subcommands `serve` (default), `bridge` (BLE on one machine → POST to a server elsewhere), `health` |
+| `cmd/mise/main.go` | Entry point, env config, subcommands `serve` (default), `bridge` (BLE on one machine → POST to a server elsewhere), `health`, `calibrate`, `retrain` (`retrain.go`: `Manager.RetrainAll` from the CLI; there is no retrain button or endpoint, and a running server only picks it up on restart), `import` (`import.go`: loads exported cooks via `store.ImportCook`, one transaction each; `-learn` clears `skip_learning`) |
+| `internal/cookcsv/` | The cook export format: `Write` (the dashboard's Export, `GET /api/cooks/{id}/export.csv`) and `Read` (`mise import`). Header block, then one row per reading. Bump `Version` when columns change; `Read` must keep reading older versions. Serials are replaced by `probe-N` |
 | `internal/combustion/` | Pure decoders for the Combustion BLE protocol: probe adverts, MeatNet node UART framing (CA FE sync, CRC-16-CCITT), Probe Status 0x45, Engine Status 0x70, Gauge adverts and Gauge Status 0x60. No I/O. Has tests. |
 | `internal/telemetry/` | `Reading`, the device-neutral sample in °F that everything downstream uses |
 | `internal/source/` | Where readings come from. `ble.go` (tinygo bluetooth: scan adverts, connect to a node, subscribe to UART), `sim.go` (a physical simulator with PI fan control, stall, and spritzes, which are the only lid openings: 1-2 min each), `source.go` (interfaces) |
-| `internal/store/` | SQLite via `modernc.org/sqlite` (pure Go). Migrations embedded from `migrations/NNN_*.sql` and applied in order. Tables: cooks, readings, predictions, model_params, cook_events, animal_factors |
+| `internal/store/` | SQLite via `modernc.org/sqlite` (pure Go). Migrations embedded from `migrations/NNN_*.sql` and applied in order. Tables: cooks, readings, predictions, model_params, cook_events, animal_factors. `cooks.skip_learning` (set only on import) keeps a cook out of `LearnableCooks` |
 | `internal/estimator/` | The prediction model. No I/O; deterministic (seeded Monte Carlo). See below. |
 | `internal/cook/manager.go` | Glue: owns live state and the active cook, ingests readings, runs the estimator, persists, retrains, and fans out SSE updates |
 | `internal/web/` | HTTP routes (`server.go`) and the embedded UI (`static/index.html`, `app.css`, `app.js`, vanilla JS + SVG charts) |
@@ -52,8 +53,11 @@ Data flow: `source` → `telemetry.Reading` → `cook.Manager.Ingest` → store 
   that `TestPlanIsRealistic` still passes.
 - `estimator.go`: `Run(Input) Estimate` is the live estimate. It is Newton
   heating with a temperature-dependent τ (γ), a plateau stall, a two-pass ridge
-  fit (`fitAndDetect`) and Monte Carlo P10/P50/P90. It blends in the probe's own
-  prediction only after the stall. `Plan` is the pre-cook estimate.
+  fit (`fitAndDetect`) and Monte Carlo P10/P50/P90. It never takes the
+  Combustion probe's prediction (there is no input for it; keep it that way:
+  the user wants the two separate). The learned per-phase `Params.Calib`
+  multiplies the result; `ModelRemainingS` is the uncorrected figure that
+  learning scores. `Plan` is the pre-cook estimate.
   `tauMods` divides the wrap (0.92) and the learned `PostStallFactor` out
   inside `fitTheta`, so the fitted k is baseline (unwrapped, pre-stall)
   heating. `disturbed()` drops fit pairs spanning a lid flag or pit dip.
@@ -67,6 +71,12 @@ Data flow: `source` → `telemetry.Reading` → `cook.Manager.Ingest` → store 
   `Steady` (applied by the manager, state in `Manager.shown/shownAt`) eases
   the shown finish time; `ModelRemainingS` stays raw. Calibration tests call
   `Run` directly, so they score the unsteadied estimate.
+- `accuracy.go`: `ScoreCook` compares mise's and the probe's recorded
+  predictions with the real finish, by phase. The web layer adds it to
+  `/api/cooks` as `accuracy`. `learnCalibration` (called from `Learn`) turns
+  mise's own past errors into `Params.Calib`. The manager records the probe's
+  prediction (`DeviceView`, state key `combustion`) in every prediction row,
+  with its set point (migration 005).
 - `carryover.go`: pull temperature from `Preset.CarryoverC` (every preset has one),
   used only when `Profile.Carryover` is set (the cook's `carryover` column,
   toggled by `Manager.SetCarryover`). Then `Profile.TargetF` is the *final* (rested) temperature; `Plan` and `Run`

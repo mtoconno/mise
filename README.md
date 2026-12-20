@@ -3,9 +3,9 @@
 A single-page barbecue dashboard for [Combustion Inc.](https://combustion.inc) thermometers. It shows live pit temperature, meat temperature and fan speed. It also estimates how long the cook has left and when it will be done, and it gets more accurate with every cook you finish.
 
 - **Live readings** from the Predictive Probe, plus fan speed from the Combustion Engine, over Bluetooth LE.
-- **Cook-time estimate**, with a likely range, the stall detected as it happens, and a finish time. The chart can show how the estimated finish time has moved over the cook (**Est. done**, on a right-hand clock axis: flat means steady).
+- **Cook-time estimate**, with a likely range, the stall detected as it happens, and a finish time. The chart can show how the estimated finish time has moved over the cook (**Est. done**, on a right-hand clock axis: flat means steady). Click any item in the chart's legend (Meat, Pit, Set point, Target, Est. done, Combustion, Spritz, ...) to hide or show that line; the scale follows the lines that are on, and the choice is remembered.
 - **Carryover** (turn on the switch on the **Carryover** card, under the current cook): the target becomes where the meat should end up after resting, and mise tells you the temperature to pull it at.
-- **History** of every cook in a local SQLite file. Each finished cook retrains the model for that meat.
+- **History** of every cook in a local SQLite file. Each finished cook retrains the model for that meat. **Export** saves any cook as a CSV file you can share.
 
 ## Quick start
 
@@ -29,6 +29,19 @@ Everything is stored in one SQLite file, `data/mise.db`, in this folder. Nothing
 - **Backups** are optional, since the file is already on your disk. For a consistent copy while the app is running, `make backup` writes a timestamped copy to `backups/`. When the app is stopped, copying the file works too.
 
 Don't point two running copies of mise (say, a native one and a Docker one) at the same file simultaneously.
+
+## Sharing cooks
+
+**Export** (in Past cooks, or on a past cook's banner) saves one cook as a CSV file: a block describing the cook, then every reading with mise's and the Combustion probe's predictions. It opens in any spreadsheet. Probe serial numbers are left out; your notes are included.
+
+To load cooks someone sent you:
+
+```sh
+go run ./cmd/mise import ~/Downloads/mise-2026-12-19-*.csv           # view and compare only
+go run ./cmd/mise import -learn ~/Downloads/mise-2026-12-19-*.csv    # ...and let them train your model
+```
+
+Imported cooks appear in Past cooks (status **Imported**) with their charts and prediction scores. By default they don't train your model, because someone else's grill, climate and habits can cook very differently from yours. With `-learn` they count like your own cooks, and mise retrains straight away. If the dashboard is running, restart it to use the new model. A cook already in your history (same meat and start time) is skipped unless you pass `-force`. Simulated cooks stay marked as simulated. To change your mind about `-learn`, delete the imported cook and import it again.
 
 ## Docker
 
@@ -96,9 +109,9 @@ The physics model, live fitting and learning live in [internal/estimator](intern
 1. **Physics prior.** Meat heats by Newton's law, `dT/dt = (T_pit − T) / τ(T)`. The time constant scales with the square of the cut's thickness (`k · weight^α`: α ≈ ⅔ for compact roasts, smaller for flat cuts like ribs). It also grows as the meat warms, since surface evaporation builds with temperature: `τ(T) ∝ 1 + γ·(T − 100°F)`. Collagen-heavy cuts (brisket, shoulder, ribs) **stall**: they plateau somewhere in a 150-182°F band and creep only a few degrees until the evaporation eases. Stall length is modelled from the weight, the pit temperature and whether the meat is wrapped (wrapping shortens it to about 60%).
 2. **Live fit.** Every 15 seconds the observed heating rate is regressed against the pit-to-meat gap to update τ for *this* piece of meat. The regression is regularised toward the prior, weights recent data more, and skips the first ~30-45 min while heat is still penetrating to the centre. The stall is located from the data when the meat climbs at under half the rate the model expects, and the fit then excludes just that interval. Stretches that span a lid opening (the Engine's lid flag, or a pit dip of more than 30°F) are left out of the fit. Heating after the stall is allowed its own pace (some cuts speed up once the surface dries, others slow down as bark forms or the collagen renders), learned per cut, and once the stall is over the readings since then are fitted on their own (weighted to the last half hour) so a cook that slows down for the last stretch gets a longer estimate as soon as the slowdown shows. Once a stall runs longer than expected, the time it still has left is drawn from what long stalls are like, not pinned to a floor. A Monte Carlo run over the remaining uncertainty gives the median and a 10-90% range. Until the meat is 30-50% of the way to done, the finish time leans on the plan made at the start (the first hour of readings is mostly heat soaking in). The finish time shown is steadied: each update moves it part of the way toward the new estimate (about 20 minutes to catch up, faster near the end), so a spritz or one noisy fit doesn't jerk it around. Without an Engine, the pit forecast is the median probe-ambient reading over the last 15 minutes, leaving out lid openings: readings that fell 30°F or more below the pit of the previous few minutes, until it recovers (a slower, deliberate turn-down is followed).
 3. **Spritzing.** Press **Add spritz** each time you spritz or mop (a second tap within 2 minutes is ignored; **Undo** removes a mis-tap). A spritz cools the surface, so the probe's core reading dips for a few minutes. The fit replaces each logged dip with a straight line from just before the spritz to where the temperature recovers, and a stall can't be detected right after a spritz. Without this, a dip can look like the start of the stall or a wrap. The minutes a spritz costs are *not* subtracted: if you spritz regularly, that is part of how fast meat cooks on your pit, and both the live fit and the learned parameters include it. On simulated cooks, adding a separate spritz forecast on top made estimates worse. Spritzes show as open dots on the meat line.
-4. **Combustion's prediction.** The probe's own estimate can't foresee a stall, so for stall-prone meats it's used only once the stall is behind you (for other meats, throughout). It's blended in log-time, with a weight learned from how well it did on past cooks. When the two disagree, the likely range widens to cover both.
+4. **Combustion's prediction, kept separate.** mise's estimate never uses the probe's own prediction. The two are shown side by side: the probe's appears under mise's in the time-remaining tile, and as a dashed **Combustion** line next to mise's **Est. done** line on the chart. Both are recorded every minute (with the temperature the probe is counting down to, which is whatever you set in the Combustion app). Once a cook is finished, both are scored against when it really finished: the **Prediction accuracy** card on a past cook shows each one's average miss in the time left, phase by phase. The history table shows the whole-cook figures. The probe's minutes are left out of its score when it was counting down to a different temperature than the cook ended at.
 5. **Carryover** (optional, per cook). Off the heat, the hotter outer layers keep feeding the centre, so the core climbs for a while. The rise is a share of the pit-to-core gap at the pull (`rise = C × (pit − core)`), so a 450°F roast coasts much further than the same roast at 225°F. C is set per cut (smaller for thin cuts like ribs and wings) and learned from your rests. Low-and-slow cuts finish close to the pit temperature, so a shoulder or brisket coasts only a degree or two; a steak or bird a few degrees. The estimate counts down to the pull temperature, which is recomputed with the live pit. Leave the probe in and the cook running while the meat rests: mise sees the pull when the probe's ambient sensor drops, shows the rise, and once it peaks, finishing the cook teaches it your carryover. Resting habits (tented or not) are shared across cuts of the same meat.
-6. **Learning.** Finishing a cook that reached its target refits k, γ and the stall length from that cook's whole curve. Each cut's parameters become a recency-weighted average of your cooks, shrunk toward the defaults (worth two cooks), so one odd cook can't throw it off. Cuts of the same meat (beef, pork, poultry, lamb, fish) share what they learn: if your beef cooks run 20% faster than the defaults, a beef cut you've never cooked starts from that too. Stored predictions are scored against what actually happened, and that sets how much to trust the probe's own estimate. **Retrain model** recomputes everything from history.
+6. **Learning.** Finishing a cook that reached its target refits k, γ and the stall length from that cook's whole curve. Each cut's parameters become a recency-weighted average of your cooks, shrunk toward the defaults (worth two cooks), so one odd cook can't throw it off. Cuts of the same meat (beef, pork, poultry, lamb, fish) share what they learn: if your beef cooks run 20% faster than the defaults, a beef cut you've never cooked starts from that too. mise also corrects itself: its own recorded predictions are scored against what actually happened, phase by phase (heating, stall, after the stall). If it has run 20% short in the stall over your cooks, later stall estimates are lengthened to match (shown as **Self-correction** under Estimate Confidence). The correction is learned from the uncorrected model, so it never feeds on itself. It is shrunk toward none (worth three cooks) and kept within -40% to +60%. The Combustion prediction plays no part in it. mise retrains on its own whenever a cook is finished or deleted. To relearn everything from history by hand (after upgrading mise, say), run `go run ./cmd/mise retrain` (or `make retrain`), then restart the dashboard if it's running.
 
 Discarded cooks and cooks that never reached their target stay in history but don't train the model. Deleting a cook retrains without it.
 
@@ -106,10 +119,10 @@ Discarded cooks and cooks that never reached their target stay in history but do
 
 | Method & path | |
 |---|---|
-| `GET /api/state` | Live snapshot: readings, current cook, estimate |
+| `GET /api/state` | Live snapshot: readings, current cook, mise's estimate and (`combustion`) the probe's own prediction |
 | `GET /api/events` | Server-sent events: `state`, `point` and `prediction` |
 | `GET /api/series` | Data points for the current cook |
-| `GET /api/predictions` | The current cook's estimate history (one a minute) |
+| `GET /api/predictions` | The current cook's prediction history, one a minute: mise's estimate and, separately, the Combustion probe's |
 | `POST /api/plan` | Pre-cook estimate for `{meat, weight_lb, target_f, pit_f}` |
 | `POST /api/cooks` | Start a cook |
 | `POST /api/cook/wrap` | Mark the current cook wrapped |
@@ -117,7 +130,8 @@ Discarded cooks and cooks that never reached their target stay in history but do
 | `POST /api/cook/carryover` | `{on: bool}`; end the cook at the pull temperature (on) or the target (off) |
 | `POST /api/cook/finish` | `{discard: bool}`; finish the current cook and retrain |
 | `GET /api/cooks`, `GET/PATCH/DELETE /api/cooks/{id}` | History |
-| `GET /api/meats`, `POST /api/model/retrain` | Presets and learned parameters |
+| `GET /api/cooks/{id}/export.csv` | Download a cook as CSV (the **Export** button in Past cooks and on a past cook's banner): a block describing the cook, then one row per reading with mise's and the Combustion probe's predictions. Probe serial numbers are left out |
+| `GET /api/meats` | Presets and learned parameters |
 | `POST /api/ingest` | Bridge readings (bearer token) |
 
 ## Development
@@ -125,8 +139,10 @@ Discarded cooks and cooks that never reached their target stay in history but do
 ```sh
 make test    # decoder, estimator (synthetic cooks with hidden truth), store
 go run ./cmd/mise calibrate   # how past estimates did: error and P10-P90 coverage at 25/50/75/90% of each cook
+go run ./cmd/mise import FILE.csv   # load an exported cook (see Sharing cooks)
+go run ./cmd/mise retrain           # relearn the model from history (also happens on finish/delete); restart the dashboard after
 MISE_REPLAY_CSV=export.csv MISE_REPLAY_MEAT=beef_plate_ribs MISE_REPLAY_WEIGHT=4.5 MISE_REPLAY_TARGET=203 \
   go test ./internal/estimator -run Replay -v   # replay a Combustion app CSV export through the estimator
 ```
 
-Layout: `cmd/mise` (entry point), `internal/combustion` (BLE packet decoding), `internal/source` (Bluetooth and simulator), `internal/estimator` (model), `internal/cook` (live state, cook lifecycle, learning), `internal/store` (SQLite), `internal/web` (HTTP API and the embedded page).
+Layout: `cmd/mise` (entry point and the `import`/`calibrate` commands), `internal/cookcsv` (the export file format), `internal/combustion` (BLE packet decoding), `internal/source` (Bluetooth and simulator), `internal/estimator` (model), `internal/cook` (live state, cook lifecycle, learning), `internal/store` (SQLite), `internal/web` (HTTP API and the embedded page).

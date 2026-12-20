@@ -34,20 +34,12 @@ type Profile struct {
 	Carryover bool `json:"carryover,omitempty"`
 }
 
-// DevicePrediction is the Combustion probe's own prediction, if available.
-type DevicePrediction struct {
-	Seconds    int     `json:"seconds"`
-	SetPointF  float64 `json:"set_point_f"`
-	Predicting bool    `json:"predicting"`
-}
-
 // Input is everything the live estimator needs.
 type Input struct {
 	Profile      Profile
 	Samples      []Sample // chronological
 	Now          time.Time
 	PitSetpointF float64 // controller set point (Engine), 0 if unknown
-	Device       *DevicePrediction
 	Params       Params
 	Spritzes     []time.Time // logged so far this cook, chronological
 }
@@ -73,9 +65,11 @@ type Estimate struct {
 	ETALate    time.Time `json:"eta_late"`
 	Progress   float64   `json:"progress"` // 0..1 by temperature
 
-	ModelRemainingS  float64  `json:"model_remaining_s"`
-	DeviceRemainingS *float64 `json:"device_remaining_s,omitempty"`
-	DeviceWeight     float64  `json:"device_weight"`
+	// ModelRemainingS is the physics model's median before the learned
+	// self-correction: what learning scores, so the correction never feeds
+	// on itself. Calibration is the correction applied (1 = none).
+	ModelRemainingS float64 `json:"model_remaining_s"`
+	Calibration     float64 `json:"calibration,omitempty"`
 
 	TauMinutes    float64 `json:"tau_minutes"` // at 140F
 	Gamma         float64 `json:"gamma"`       // slow-down of heating per F
@@ -933,28 +927,14 @@ func Run(in Input) Estimate {
 		e.SpritzEveryMin = prm.SpritzEvery
 	}
 
+	// mise's own estimate only: the Combustion probe's prediction is
+	// recorded beside it for comparison but never mixed in.
 	e.ModelRemainingS = p50 * 60
-	e.RemainingS, e.P10S, e.P90S = p50*60, p10*60, p90*60
-
-	// Blend with the probe's own prediction. Its model does not foresee the
-	// stall, so for stall-prone meats it runs far short until the stall is
-	// behind us: it is used (and recorded for learning) only after that.
-	stallAhead := p.Stall && !st.done
-	if d := in.Device; d != nil && d.Predicting && d.Seconds > 0 &&
-		math.Abs(d.SetPointF-prof.TargetF) <= 2 && !stallAhead {
-		ds := float64(d.Seconds)
-		e.DeviceRemainingS = &ds
-		w := clamp(prm.DeviceWeight, 0, 1)
-		e.DeviceWeight = w
-		model := math.Max(e.RemainingS, 1)
-		blended := math.Exp(w*math.Log(ds) + (1-w)*math.Log(model))
-		ratio := blended / model
-		e.RemainingS = blended
-		// Shift the range with the blend, but keep both predictions inside
-		// it: when they disagree, the honest range is wider.
-		e.P10S = math.Min(e.P10S*ratio, math.Min(ds, model))
-		e.P90S = math.Max(e.P90S*ratio, math.Max(ds, model))
+	cal := prm.Calibration(e.Phase)
+	if cal != 1 {
+		e.Calibration = cal
 	}
+	e.RemainingS, e.P10S, e.P90S = p50*60*cal, p10*60*cal, p90*60*cal
 
 	if pitF < prof.TargetF+20 {
 		e.Warnings = append(e.Warnings, "Pit is barely above the target temperature; raise the pit or expect a very long finish.")
