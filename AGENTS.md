@@ -119,8 +119,10 @@ mean probe ambient. Gauges are decoded in `combustion/gauge.go`. Keep the
 single-probe UI unchanged: the multi-probe parts render only when
 `current.probes` or a reading's `probes` has more than one entry.
 The chart's estimated-finish-time line (right clock axis) comes from the stored predictions (one a minute):
-`Manager.Predictions()`, `GET /api/predictions`, SSE `prediction`; toggled by
-`#btn-trend` (localStorage `mise.trend`). The fan chart takes the temperature
+`Manager.Predictions()`, `GET /api/predictions`, SSE `prediction`. Every series
+toggles from its legend button (`.lg[data-series]`; hidden ones are kept in
+localStorage `mise.hidden`). `docs/screenshot-*.png` (the README's picture)
+is a replay of a real cook with a simulated Engine. The fan chart takes the temperature
 chart's horizontal padding so their time axes line up.
 Durations in `Params` and `Estimate` are minutes unless the field name ends in
 `S` (seconds).
