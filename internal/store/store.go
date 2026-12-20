@@ -162,6 +162,7 @@ type Cook struct {
 	TargetReachedAt  *time.Time              `json:"target_reached_at,omitempty"`
 	EndedAt          *time.Time              `json:"ended_at,omitempty"`
 	InitialEstimateS *float64                `json:"initial_estimate_s,omitempty"`
+	Carryover        bool                    `json:"carryover"` // end at the pull temperature
 	Analysis         *estimator.CookAnalysis `json:"analysis,omitempty"`
 }
 
@@ -169,12 +170,12 @@ type Cook struct {
 func (c *Cook) Profile() estimator.Profile {
 	return estimator.Profile{
 		Meat: c.Meat, WeightLb: c.WeightLb, TargetF: c.TargetF, PitF: c.PitF,
-		StartedAt: c.StartedAt, WrappedAt: c.WrappedAt,
+		StartedAt: c.StartedAt, WrappedAt: c.WrappedAt, Carryover: c.Carryover,
 	}
 }
 
 const cookCols = `id, name, meat, weight_lb, target_f, pit_f, probe_serial, source, status, notes,
-	started_at, wrapped_at, target_reached_at, ended_at, initial_estimate_s, analysis_json`
+	started_at, wrapped_at, target_reached_at, ended_at, initial_estimate_s, analysis_json, carryover`
 
 func scanCook(row interface{ Scan(...any) error }) (*Cook, error) {
 	var c Cook
@@ -183,7 +184,7 @@ func scanCook(row interface{ Scan(...any) error }) (*Cook, error) {
 	var initial sql.NullFloat64
 	var analysis sql.NullString
 	err := row.Scan(&c.ID, &c.Name, &c.Meat, &c.WeightLb, &c.TargetF, &c.PitF, &c.ProbeSerial,
-		&c.Source, &c.Status, &c.Notes, &started, &wrapped, &reached, &ended, &initial, &analysis)
+		&c.Source, &c.Status, &c.Notes, &started, &wrapped, &reached, &ended, &initial, &analysis, &c.Carryover)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -205,9 +206,9 @@ func scanCook(row interface{ Scan(...any) error }) (*Cook, error) {
 // CreateCook inserts a new active cook. Only one cook may be active.
 func (s *Store) CreateCook(ctx context.Context, c *Cook) error {
 	res, err := s.db.ExecContext(ctx, `INSERT INTO cooks
-		(name, meat, weight_lb, target_f, pit_f, probe_serial, source, status, notes, started_at, initial_estimate_s)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
-		c.Name, c.Meat, c.WeightLb, c.TargetF, c.PitF, c.ProbeSerial, c.Source, c.Notes, ms(c.StartedAt), c.InitialEstimateS)
+		(name, meat, weight_lb, target_f, pit_f, probe_serial, source, status, notes, started_at, initial_estimate_s, carryover)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+		c.Name, c.Meat, c.WeightLb, c.TargetF, c.PitF, c.ProbeSerial, c.Source, c.Notes, ms(c.StartedAt), c.InitialEstimateS, c.Carryover)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return errors.New("a cook is already active")
@@ -255,9 +256,9 @@ func (s *Store) UpdateCook(ctx context.Context, c *Cook) error {
 		analysis = string(b)
 	}
 	_, err := s.db.ExecContext(ctx, `UPDATE cooks SET name = ?, notes = ?, probe_serial = ?, status = ?,
-		wrapped_at = ?, target_reached_at = ?, ended_at = ?, analysis_json = ? WHERE id = ?`,
+		wrapped_at = ?, target_reached_at = ?, ended_at = ?, analysis_json = ?, carryover = ? WHERE id = ?`,
 		c.Name, c.Notes, c.ProbeSerial, c.Status, msPtr(c.WrappedAt), msPtr(c.TargetReachedAt),
-		msPtr(c.EndedAt), analysis, c.ID)
+		msPtr(c.EndedAt), analysis, c.Carryover, c.ID)
 	return err
 }
 
@@ -363,9 +364,12 @@ func Samples(rs []Reading) []estimator.Sample {
 		if r.CoreF == nil {
 			continue
 		}
-		s := estimator.Sample{T: r.T, CoreF: *r.CoreF}
+		s := estimator.Sample{T: r.T, CoreF: *r.CoreF, LidOpen: r.LidOpen}
 		if r.PitF != nil {
 			s.PitF = *r.PitF
+		}
+		if r.AmbientF != nil {
+			s.AmbientF = *r.AmbientF
 		}
 		out = append(out, s)
 	}

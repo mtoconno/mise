@@ -33,6 +33,8 @@ type Sim struct {
 	meat      estimator.Preset
 	weight    float64
 	targetF   float64
+	pullF     float64 // the pull temperature, used when carryover is on
+	carryover bool
 	coreF     float64
 	tauTrue   float64
 	stallLeft float64 // minutes of stall remaining (true)
@@ -45,6 +47,11 @@ type Sim struct {
 	stallDone  bool
 	wrapped    bool
 	insertAt   time.Time
+	// Off the heat and resting: the heat still banked in the outer layers
+	// that will reach the core.
+	pulled   bool
+	pulledAt time.Time
+	restBank float64
 }
 
 const (
@@ -99,6 +106,9 @@ func (s *Sim) CookStarted(c CookInfo) {
 	if c.PitF > 0 {
 		s.setF = c.PitF
 	}
+	s.carryover = c.Carryover
+	s.pullF, _ = estimator.PullTemp(estimator.DefaultParams(p).Carry(p), c.TargetF, s.setF)
+	s.pulled, s.restBank = false, 0
 	// This particular cut heats 0.8x-1.25x as fast as the preset assumes and
 	// stalls 0.6x-1.6x as long.
 	k := p.KMinutes * math.Exp(s.rng.NormFloat64()*0.12)
@@ -136,8 +146,9 @@ func (s *Sim) CookEnded() {
 	s.cooking = false
 }
 
-// Spritzed implements Spritzer: the lid opens briefly, the surface cools
-// and the meat loses a few minutes of heating.
+// Spritzed implements Spritzer: the lid opens for a minute or two (the only
+// time it does), the surface cools and the meat loses a few minutes of
+// heating.
 func (s *Sim) Spritzed() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -145,7 +156,7 @@ func (s *Sim) Spritzed() {
 		return
 	}
 	now := s.nowLocked()
-	s.lidUntil = now.Add(40 * time.Second)
+	s.lidUntil = now.Add(time.Duration(60+s.rng.IntN(61)) * time.Second)
 	s.surfCool = 8
 	if s.inStall {
 		s.stallLeft += s.spritzCost
@@ -210,12 +221,9 @@ func (s *Sim) step(now time.Time) []telemetry.Reading {
 	defer s.mu.Unlock()
 	dtMin := simStep.Minutes()
 
-	// --- pit: first-order fire, PI-controlled fan, occasional lid opening.
+	// --- pit: first-order fire, PI-controlled fan; the lid opens only to
+	// spritz.
 	lid := now.Before(s.lidUntil)
-	if !lid && s.cooking && s.rng.Float64() < dtMin/150 { // ~every 2.5h
-		s.lidUntil = now.Add(time.Duration(60+s.rng.IntN(120)) * time.Second)
-		lid = true
-	}
 	errF := s.setF - s.pitF
 	if lid {
 		s.fan = 0
@@ -235,7 +243,19 @@ func (s *Sim) step(now time.Time) []telemetry.Reading {
 	var surface float64
 	if s.cooking {
 		settled := now.Sub(s.insertAt) > 3*time.Minute
+		if settled && !s.pulled && s.meat.CarryoverC > 0 && s.coreF >= s.endF() {
+			// Taken off at the pull temperature. This cut coasts within
+			// ~15% of what the preset expects.
+			s.pulled, s.pulledAt = true, now
+			s.restBank = s.meat.CarryoverC * (s.pitF - s.coreF) * math.Exp(s.rng.NormFloat64()*0.15)
+		}
 		switch {
+		case s.pulled:
+			// Resting: the banked heat reaches the core over a few minutes
+			// while the whole piece slowly cools.
+			gain := s.restBank * (1 - math.Exp(-dtMin/6))
+			s.restBank -= gain
+			s.coreF += gain - (s.coreF-70)/1500*dtMin
 		case !settled:
 			s.coreF += (38 - s.coreF) * 0.6
 		case s.pauseLeft > 0 && !s.inStall:
@@ -260,6 +280,12 @@ func (s *Sim) step(now time.Time) []telemetry.Reading {
 	}
 	core := s.coreF + s.rng.NormFloat64()*0.1
 	ambientProbe := s.pitF - 8 + s.rng.NormFloat64()*1.5
+	if s.pulled {
+		// The handle end of the probe is in room air now.
+		m := now.Sub(s.pulledAt).Minutes()
+		ambientProbe = 75 + (s.pitF-8-75)*math.Exp(-m/1.5) + s.rng.NormFloat64()*1.5
+		surface = s.coreF + (ambientProbe-s.coreF)*0.2
+	}
 
 	probe := &telemetry.Probe{
 		Serial: "SIM00001", ProbeID: 1, Mode: "normal",
@@ -269,11 +295,11 @@ func (s *Sim) step(now time.Time) []telemetry.Reading {
 	for i := range probe.TempsF {
 		probe.TempsF[i] = core + (ambientProbe-core)*float64(i)/7
 	}
-	if s.cooking && now.Sub(s.insertAt) > 10*time.Minute && s.coreF < s.targetF {
+	if s.cooking && !s.pulled && now.Sub(s.insertAt) > 10*time.Minute && s.coreF < s.endF() {
 		// The probe's own prediction does not know about the stall.
 		secs := s.trueRemainingMinutes(false) * 60 * math.Exp(s.rng.NormFloat64()*0.05)
 		probe.Prediction = &telemetry.Prediction{
-			State: "predicting", Seconds: int(secs), SetPointF: s.targetF, EstCoreF: core,
+			State: "predicting", Seconds: int(secs), SetPointF: s.endF(), EstCoreF: core,
 		}
 	}
 
@@ -325,17 +351,33 @@ func (s *Sim) slow(t float64) float64 {
 	return math.Max((1+g*(t-100))/(1+40*g), 0.2)
 }
 
+// endF is where the meat comes off: the pull temperature with carryover on,
+// else the target.
+func (s *Sim) endF() float64 {
+	if s.carryover && s.pullF > 0 {
+		return s.pullF
+	}
+	return s.targetF
+}
+
+// CarryoverSet implements source.CarryoverAware.
+func (s *Sim) CarryoverSet(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.carryover = on
+}
+
 // trueRemainingMinutes integrates the hidden physics forward at the set point.
 func (s *Sim) trueRemainingMinutes(withStall bool) float64 {
 	T := s.coreF
-	tp := math.Max(s.setF, s.targetF+10)
+	tp := math.Max(s.setF, s.endF()+10)
 	stallLeft := s.stallLeft
 	inStall, done := s.inStall, s.stallDone
 	if !withStall {
 		inStall, done = false, true
 	}
 	var m float64
-	for T < s.targetF && m < 48*60 {
+	for T < s.endF() && m < 48*60 {
 		if s.meat.Stall && !done && T >= s.onset() {
 			inStall = true
 		}

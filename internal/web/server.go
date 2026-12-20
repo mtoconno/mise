@@ -58,6 +58,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
 	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.M.State()) })
 	mux.HandleFunc("GET /api/series", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.M.Series()) })
+	mux.HandleFunc("GET /api/predictions", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.M.Predictions()) })
 	mux.HandleFunc("GET /api/events", s.events)
 	mux.HandleFunc("GET /api/meats", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.M.Meats()) })
 	mux.HandleFunc("POST /api/plan", s.plan)
@@ -68,6 +69,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/cooks/{id}", s.patchCook)
 	mux.HandleFunc("DELETE /api/cooks/{id}", s.deleteCook)
 	mux.HandleFunc("POST /api/cook/wrap", s.wrap)
+	mux.HandleFunc("POST /api/cook/carryover", s.carryover)
 	mux.HandleFunc("POST /api/cook/spritz", s.spritz)
 	mux.HandleFunc("DELETE /api/cook/spritz", s.undoSpritz)
 	mux.HandleFunc("POST /api/cook/finish", s.finish)
@@ -307,6 +309,21 @@ func (s *Server) deleteCook(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) wrap(w http.ResponseWriter, r *http.Request) {
 	if err := s.M.MarkWrapped(r.Context()); err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, s.M.State())
+}
+
+func (s *Server) carryover(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		On bool `json:"on"`
+	}
+	if err := decode(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.M.SetCarryover(r.Context(), req.On); err != nil {
 		fail(w, err)
 		return
 	}

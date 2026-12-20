@@ -20,6 +20,8 @@ type CookInfo struct {
 	WeightLb float64
 	TargetF  float64
 	PitF     float64
+	// Carryover: the cook comes off at the pull temperature, not the target.
+	Carryover bool
 	// Set when an in-progress cook is resumed after a restart.
 	ResumeAt  time.Time
 	LastCoreF float64
@@ -31,6 +33,12 @@ type CookAware interface {
 	CookStarted(CookInfo)
 	CookEnded()
 	Wrapped()
+}
+
+// CarryoverAware sources are told when carryover is switched on or off
+// mid-cook (the simulator moves where it takes the meat off).
+type CarryoverAware interface {
+	CarryoverSet(on bool)
 }
 
 // Spritzer sources react to the meat being spritzed (the simulator).

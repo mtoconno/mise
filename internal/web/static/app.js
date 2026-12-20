@@ -8,6 +8,8 @@ const ui = {
   probeDetail: localStorage.getItem("mise.probeDetail") === "1",
   state: null,
   series: [],      // live series
+  preds: [],       // live estimate history (one a minute)
+  trend: localStorage.getItem("mise.trend") !== "0", // time-left line on the chart
   meats: [],
   past: null,      // {cook, readings, predictions} when viewing history
 };
@@ -22,6 +24,10 @@ function toUnit(f) { return ui.unit === "C" ? (f - 32) * 5 / 9 : f; }
 function fromUnit(v) { return ui.unit === "C" ? v * 9 / 5 + 32 : v; }
 function fmtTemp(f, digits = 0) { return f == null ? "--" : toUnit(f).toFixed(digits); }
 function deg() { return ui.unit === "C" ? "°C" : "°F"; }
+// A temperature difference (a rise), not a temperature.
+function fmtDelta(f, digits = 0) { return f == null ? "--" : (ui.unit === "C" ? f * 5 / 9 : f).toFixed(digits); }
+// The pull temperature, when the cut has carryover worth acting on.
+function pullOf(e) { return e && e.pull_f && e.carryover_f >= 0.5 ? e.pull_f : null; }
 
 function fmtDur(sec) {
   if (sec == null || !isFinite(sec)) return "--";
@@ -31,9 +37,12 @@ function fmtDur(sec) {
   if (m === 60) return `${h + 1}h 0m`;
   return `${h}h ${m}m`;
 }
+// Days ("tomorrow", "Sat") are judged against the server's clock, which is
+// the clock the readings carry (the simulator's runs fast).
+function serverNow() { return ui.state && ui.state.now ? new Date(ui.state.now) : new Date(); }
 function fmtClock(t) {
   const d = new Date(t);
-  const now = new Date();
+  const now = serverNow();
   const opts = { hour: "numeric", minute: "2-digit" };
   const s = d.toLocaleTimeString([], opts);
   const dayDiff = Math.round((new Date(d.toDateString()) - new Date(now.toDateString())) / 864e5);
@@ -51,7 +60,7 @@ function fmtRange(a, b) {
 function fmtDate(t) { return new Date(t).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" }); }
 function meatName(id) { const m = ui.meats.find((x) => x.id === id); return m ? m.name : id; }
 
-const PHASES = { waiting: "Planning", heating: "Heating", stall: "Stall", post_stall: "Past the stall", done: "Done" };
+const PHASES = { waiting: "Planning", heating: "Heating", stall: "Stall", post_stall: "Past the stall", done: "Done", resting: "Resting" };
 const FAN = { on: "Blowing", off: "Idle", paused: "Paused", lid_open: "Lid open", power_down: "Powered down" };
 
 function el(tag, attrs = {}, text) {
@@ -118,8 +127,6 @@ function renderTiles() {
   $("meat-val").textContent = fmtTemp(c.meat_f);
   const cook = s.cook;
   const meatBits = [];
-  if (cook) meatBits.push(`Target ${fmtTemp(cook.target_f)}${deg()}`);
-  if (c.surface_f != null) meatBits.push(`Surface ${fmtTemp(c.surface_f)}${deg()}`);
   if (s.probe && s.probe.battery_low) meatBits.push("⚠ Probe battery low");
   rememberProbeIds(s.probes);
   renderMeatProbes(c);
@@ -143,15 +150,31 @@ function renderTiles() {
   if (cook && e) {
     phase.hidden = false;
     phase.textContent = PHASES[e.phase] || e.phase;
-    phase.className = "chip " + (e.phase === "stall" ? "stall" : e.phase === "done" ? "done" : "");
-    if (e.phase === "done") {
-      $("remain-val").textContent = "Ready";
-      $("eta-line").textContent = cook.target_reached_at ? `Hit target at ${fmtClock(cook.target_reached_at)}` : "Target reached";
+    phase.className = "chip " + (e.phase === "stall" ? "stall" : e.phase === "done" || e.phase === "resting" ? "done" : "");
+    const pull = pullOf(e);
+    if (e.phase === "resting") {
+      // Off the heat: follow the carryover.
+      const up = e.rest_peak_f - e.pulled_core_f;
+      $("remain-val").textContent = "Resting";
+      $("eta-line").textContent = `Pulled at ${fmtTemp(e.pulled_core_f, 1)}${deg()}, ${fmtClock(e.pulled_at)}`;
+      $("range-line").textContent = e.rest_peaked
+        ? `Peaked at ${fmtTemp(e.rest_peak_f, 1)}${deg()} (+${fmtDelta(up, 1)}${deg()}) · now ${fmtTemp(e.rest_core_f, 1)}${deg()}`
+        : `Up ${fmtDelta(up, 1)}${deg()} so far · expect about +${fmtDelta(e.carryover_f)}${deg()}, to ${fmtTemp(e.pulled_core_f + e.carryover_f)}${deg()}`;
+    } else if (e.phase === "done") {
+      $("remain-val").textContent = pull != null ? "Pull now" : "Ready";
+      const hit = cook.target_reached_at ? ` at ${fmtClock(cook.target_reached_at)}` : "";
+      $("eta-line").textContent = pull != null
+        ? `Hit ${fmtTemp(pull)}${deg()}${hit}; it should coast to ${fmtTemp(e.final_f)}${deg()} resting`
+        : (hit ? `Hit target${hit}` : "Target reached");
       $("range-line").textContent = `Cook time ${fmtDur(s.elapsed_s)}`;
     } else {
       $("remain-val").textContent = fmtDur(e.remaining_s);
-      $("eta-line").textContent = `Done around ${fmtClock(e.eta)}`;
-      $("range-line").textContent = `Likely ${fmtRange(e.eta_early, e.eta_late)} · elapsed ${fmtDur(s.elapsed_s)}`;
+      $("eta-line").textContent = pull != null
+        ? `Pull at ${fmtTemp(pull)}${deg()} around ${fmtClock(e.eta)}`
+        : `Done around ${fmtClock(e.eta)}`;
+      $("range-line").textContent = e.settling
+        ? `Planned for now; live estimate once the meat warms up · elapsed ${fmtDur(s.elapsed_s)}`
+        : `Likely ${fmtRange(e.eta_early, e.eta_late)} · elapsed ${fmtDur(s.elapsed_s)}`;
     }
   } else {
     phase.hidden = true;
@@ -171,6 +194,7 @@ function renderSide() {
   $("start-card").hidden = !!cook || !!ui.past;
   $("cook-card").hidden = !cook || !!ui.past;
   $("model-card").hidden = !cook || !s.estimate || !!ui.past;
+  $("carry-card").hidden = !cook || !!ui.past;
 
 
   if (!cook) return;
@@ -188,17 +212,26 @@ function renderSide() {
     const sns = cook.probe_serial.split(",");
     fact(f, sns.length > 1 ? "Probes" : "Probe", sns.map(probeLabel).join(", "));
   }
+  setCarrySwitch(!!cook.carryover);
+  renderCarryover(cook, s.estimate);
   $("btn-wrap").disabled = !!cook.wrapped_at;
   $("btn-wrap").textContent = cook.wrapped_at ? "Wrapped" : "Mark wrapped";
-  $("finish-hint").textContent = cook.target_reached_at
-    ? "Target reached. Finishing saves this cook and retrains the model for this meat."
-    : "Finishing before the target is reached keeps the cook but it won't train the model.";
+  const ph = s.estimate && s.estimate.phase;
+  $("finish-hint").textContent = ph === "resting"
+    ? (s.estimate.rest_peaked
+      ? "It has peaked. Finishing now saves the cook and learns your carryover from this rest."
+      : "Leave the probe in until the temperature peaks so mise can learn your carryover, then finish.")
+    : ph === "done" && pullOf(s.estimate) != null
+      ? "Take it off and rest it with the probe in, keeping the cook running; finish once it peaks."
+      : cook.target_reached_at
+        ? "Target reached. Finishing saves this cook and retrains the model for this meat."
+        : "Finishing before the target is reached keeps the cook but it won't train the model.";
 
   const e = s.estimate;
   if (!e) return;
   const m = $("model-facts");
   m.replaceChildren();
-  if (e.phase === "done") {
+  if (e.phase === "done" || e.phase === "resting") {
     $("model-card").hidden = true;
     return;
   }
@@ -210,9 +243,67 @@ function renderSide() {
   } else {
     fact(m, "Estimated stall temp", "No stall expected");
   }
+
   const w = $("warnings");
   w.replaceChildren(...(e.warnings || []).map((t) => el("li", {}, t)));
 }
+
+// The Carryover card's body, shown while its switch is on: where to pull it,
+// and once it's off the heat, how the rest is going.
+function renderCarryover(cook, e) {
+  const f = $("carry-facts");
+  f.replaceChildren();
+  if (!cook.carryover || !e) return;
+  const hint = $("carry-hint");
+  fact(f, "Target after resting", `${fmtTemp(cook.target_f)}${deg()}`);
+  if (e.phase === "resting") {
+    const up = e.rest_peak_f - e.pulled_core_f;
+    fact(f, "Pulled at", `${fmtTemp(e.pulled_core_f, 1)}${deg()}, ${fmtClock(e.pulled_at)}`);
+    fact(f, "Expected rise", `about +${fmtDelta(e.carryover_f, 1)}${deg()}`);
+    fact(f, e.rest_peaked ? "Peaked at" : "Highest so far", `${fmtTemp(e.rest_peak_f, 1)}${deg()} (+${fmtDelta(up, 1)}${deg()})`);
+    fact(f, "Now", `${fmtTemp(e.rest_core_f, 1)}${deg()}`);
+    hint.textContent = e.rest_peaked
+      ? "It has peaked. Finishing the cook now saves this rest, so the next pull temperature uses your real carryover."
+      : "Leave the probe in while it rests; the core is still climbing.";
+    return;
+  }
+  const pull = pullOf(e);
+  if (pull == null) {
+    fact(f, "Pull at", "the target");
+    hint.textContent = "The pit is too close to the target for the meat to coast up after it comes off.";
+    return;
+  }
+  fact(f, "Pull at", `${fmtTemp(pull)}${deg()}`);
+  fact(f, "Expected rise", `+${fmtDelta(e.carryover_f, 1)}${deg()} (pit ${fmtTemp(e.pit_forecast_f)}${deg()})`);
+  hint.textContent = e.phase === "done"
+    ? "Take it off now and rest it with the probe in, keeping the cook running, so mise can watch the rise."
+    : "The hotter the pit, the more it coasts, so the pull temperature follows the pit. The time remaining counts down to the pull.";
+}
+
+// The switch on the Carryover card: on expands the card to show where to
+// pull it; off folds it away.
+function setCarrySwitch(on) {
+  const sw = $("sw-carry"), body = $("carry-body");
+  sw.setAttribute("aria-checked", String(on));
+  body.dataset.open = String(on);
+  body.inert = !on;
+}
+
+$("sw-carry").addEventListener("click", async (ev) => {
+  const sw = ev.currentTarget;
+  const on = sw.getAttribute("aria-checked") !== "true";
+  setCarrySwitch(on); // flip at once, like a native switch
+  sw.disabled = true;
+  try {
+    ui.state = await api("POST", "/api/cook/carryover", { on });
+    renderTiles(); renderSide(); drawCharts();
+  } catch (err) {
+    setCarrySwitch(!on);
+    alert(err.message);
+  } finally {
+    sw.disabled = false;
+  }
+});
 
 // ---------------------------------------------------------------------------
 // Charts
@@ -277,6 +368,34 @@ function linePath(pts, xs, ys, key) {
   return d;
 }
 
+// The estimate's history for the finish-time line: when each stored
+// snapshot (one a minute) said the cook would be done, plus the live
+// estimate at the latest reading. eta/lo/hi are clock times in ms.
+function trendPoints() {
+  if (!ui.trend) return [];
+  const pt = (t, e) => ({ _t: t, eta: t + e.remaining_s * 1000, lo: t + (e.p10_s || e.remaining_s) * 1000, hi: t + (e.p90_s || e.remaining_s) * 1000 });
+  const raw = (ui.past ? ui.past.predictions : ui.preds) || [];
+  const out = raw.filter((p) => p.remaining_s > 0 && p.phase !== "done" && p.phase !== "resting")
+    .map((p) => pt(new Date(p.t).getTime(), p));
+  const e = !ui.past && ui.state && ui.state.estimate;
+  const last = ui.series[ui.series.length - 1];
+  if (e && last && e.remaining_s > 0 && e.phase !== "done" && e.phase !== "resting") {
+    const t = new Date(last.t).getTime();
+    if (!out.length || t > out[out.length - 1]._t) out.push(pt(t, e));
+  }
+  return out;
+}
+
+// Clock-time ticks (local time) for the finish-time axis.
+function clockTicks(lo, hi, maxTicks) {
+  const steps = [5, 10, 15, 30, 60, 120, 180, 240, 360, 480, 720].map((m) => m * 60e3);
+  const step = steps.find((s) => (hi - lo) / s <= maxTicks) || 1440 * 60e3;
+  const tzo = new Date(lo).getTimezoneOffset() * 60e3;
+  const out = [];
+  for (let t = Math.ceil((lo - tzo) / step) * step + tzo; t <= hi; t += step) out.push(t);
+  return out;
+}
+
 function nearestPoint(pts, ts) {
   let best = null, bd = Infinity;
   for (const p of pts) { const d = Math.abs(p._t - ts); if (d < bd) { bd = d; best = p; } }
@@ -286,7 +405,10 @@ function nearestPoint(pts, ts) {
 function drawTempChart() {
   const host = $("chart");
   const W = host.clientWidth, H = host.clientHeight;
-  const pad = { l: 44, r: 56, t: 12, b: 24 };
+  const trend = trendPoints();
+  // Room on the right for the time axis when the time-left line is on.
+  const pad = { l: 44, r: trend.length ? 142 : 56, t: trend.length ? 24 : 12, b: 24 };
+  $("lk-trend-item").hidden = !trend.length;
   const pts = seriesForChart().map((p) => ({ ...p, _t: new Date(p.t).getTime() }));
   const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" });
   host.replaceChildren(root);
@@ -303,7 +425,7 @@ function drawTempChart() {
   let t0 = pts[0]._t, t1 = pts[pts.length - 1]._t;
   // Leave room to show the predicted finish if it is near.
   let showEta = false;
-  if (est && est.phase !== "done" && cook) {
+  if (est && est.phase !== "done" && est.phase !== "resting" && cook) {
     const eta = new Date(est.eta).getTime();
     if (eta - t1 < (t1 - t0) * 0.6 + 30 * 60e3) { t1 = Math.max(t1, new Date(est.eta_late).getTime()); showEta = true; }
   }
@@ -326,6 +448,9 @@ function drawTempChart() {
   const vals = [];
   for (const p of pts) for (const k of [...meatKeys, "pit_f", "setpoint_f"]) if (p[k] != null) vals.push(toUnit(p[k]));
   if (cook) vals.push(toUnit(cook.target_f));
+  const pullF = pullOf(est);
+  if (pullF != null) vals.push(toUnit(pullF));
+  $("lk-pull-item").hidden = pullF == null;
   if (!vals.length || W <= pad.l + pad.r || H <= pad.t + pad.b) {
     // No temperatures yet, or the chart is hidden / too small to draw.
     if (vals.length === 0 && W > 0) {
@@ -366,6 +491,35 @@ function drawTempChart() {
     t.textContent = "stall";
     root.append(t);
   }
+  // The estimated finish time over the cook, on its own clock axis at the
+  // right: a flat line is a steady estimate; a rise means it slipped later.
+  let yr = null;
+  if (trend.length) {
+    // Just the line: the likely range (hours wide on a long cook) would
+    // flatten it; the tooltip and the estimate card give the range.
+    const etas = trend.map((p) => p.eta);
+    let lo = Math.min(...etas), hi = Math.max(...etas);
+    // Keep the scale in proportion to the cook: at least 2 h, or 30% of the
+    // cook, so a 20-minute wobble on a 12-hour cook looks like one.
+    const cookLen = etas[etas.length - 1] - trend[0]._t;
+    const span = Math.max(hi - lo, 2 * 3600e3, 0.3 * cookLen) * 1.08;
+    const mid = (lo + hi) / 2;
+    lo = mid - span / 2; hi = mid + span / 2;
+    const plotH = H - pad.t - pad.b;
+    yr = (t) => pad.t + (1 - (Math.min(Math.max(t, lo), hi) - lo) / (hi - lo)) * plotH;
+    const ax = W - 6;
+    for (const tk of clockTicks(lo, hi, Math.max(2, Math.floor(plotH / 45)))) {
+      const t = svg("text", { x: ax, y: yr(tk) + 4, "text-anchor": "end", class: "axis-text" });
+      t.textContent = new Date(tk).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      root.append(t);
+    }
+    const title = svg("text", { x: ax, y: 11, "text-anchor": "end", class: "axis-text axis-title" });
+    title.textContent = "est. done";
+    root.append(title);
+    const d = trend.map((p, i) => (i ? "L" : "M") + xs(p._t).toFixed(1) + "," + yr(p.eta).toFixed(1)).join("");
+    root.append(svg("path", { d, class: "line line-trend" }));
+  }
+
   // Predicted finish window.
   if (showEta) {
     const a = new Date(est.eta_early).getTime(), b = new Date(est.eta_late).getTime(), m = new Date(est.eta).getTime();
@@ -378,6 +532,19 @@ function drawTempChart() {
   if (cook) {
     const y = ys(cook.target_f);
     root.append(svg("line", { x1: pad.l, x2: W - pad.r, y1: y, y2: y, class: "line line-target" }));
+    // With carryover, the pull line sits below the target; name both at the
+    // left edge, clear of the end labels (the legend is hidden on small
+    // screens).
+    if (pullF != null) {
+      const yp = ys(pullF);
+      root.append(svg("line", { x1: pad.l, x2: W - pad.r, y1: yp, y2: yp, class: "line line-pull" }));
+      const near = Math.abs(yp - y) < 13;
+      const lt = svg("text", { x: pad.l + 4, y: y - 4, class: "axis-text line-name" });
+      lt.textContent = "target";
+      const lp = svg("text", { x: pad.l + 4, y: near ? yp + 12 : yp - 4, class: "axis-text line-name" });
+      lp.textContent = "pull";
+      root.append(lt, lp);
+    }
   }
   root.append(svg("path", { d: linePath(pts, xs, ys, "setpoint_f"), class: "line line-set" }));
   root.append(svg("path", { d: linePath(pts, xs, ys, "pit_f"), class: "line line-pit" }));
@@ -406,8 +573,13 @@ function drawTempChart() {
     serials.forEach((sn) => { const v = last["probe:" + sn]; if (v != null) labels.push({ y: ys(v), text: `${fmtTemp(v)}° ${probeLabel(sn).toLowerCase()}` }); });
   } else if (last.core_f != null) labels.push({ y: ys(last.core_f), text: `${fmtTemp(last.core_f)}° meat` });
   if (last.pit_f != null) labels.push({ y: ys(last.pit_f), text: `${fmtTemp(last.pit_f)}° pit` });
+  // Name the finish-time line at "now" only while the cook is still going.
+  if (yr && est && est.phase !== "done" && est.phase !== "resting") {
+    const tl = trend[trend.length - 1];
+    labels.push({ y: yr(tl.eta), text: `done ${new Date(tl.eta).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` });
+  }
   labels.sort((a, b) => a.y - b.y);
-  for (let i = 1; i < labels.length; i++) if (labels[i].y - labels[i - 1].y < 14) labels[i].y = labels[i - 1].y + 14;
+  for (let i = 1; i < labels.length; i++) if (labels[i].y - labels[i - 1].y < 15) labels[i].y = labels[i - 1].y + 15;
   const lx = xs(last._t) + 6;
   for (const l of labels) {
     const t = svg("text", { x: Math.min(lx, W - pad.r + 4), y: l.y + 4, class: "end-label" });
@@ -418,18 +590,21 @@ function drawTempChart() {
   const cross = svg("line", { y1: pad.t, y2: H - pad.b, class: "crosshair", visibility: "hidden" });
   const meatDots = meatKeys.map((k, i) => [svg("circle", { r: 4.5, class: i === 0 || k === "meat:plain" ? "dot-meat" : "dot-meat2", visibility: "hidden" }), k]);
   const dp = svg("circle", { r: 4.5, class: "dot-pit", visibility: "hidden" });
-  root.append(cross, ...meatDots.map(([d]) => d), dp);
-  charts.temp = { host, xs, ys, pts, pad, W, H, t0, t1, cross, serials: multi ? serials : [], dots: [...meatDots, [dp, "pit_f"]] };
+  const dt = svg("circle", { r: 4.5, class: "dot-trend", visibility: "hidden" });
+  root.append(cross, ...meatDots.map(([d]) => d), dp, dt);
+  charts.temp = { host, xs, ys, pts, pad, W, H, t0, t1, cross, serials: multi ? serials : [], dots: [...meatDots, [dp, "pit_f"]],
+    trend, yr, trendDot: dt };
 }
 
 function drawFanChart() {
   const host = $("fan-chart");
   const W = host.clientWidth, H = host.clientHeight;
-  const pad = { l: 44, r: 56, t: 8, b: 18 };
+  const tc = charts.temp;
+  // Same left/right padding as the temperature chart, so the times line up.
+  const pad = { l: 44, r: tc ? tc.pad.r : 56, t: 8, b: 18 };
   const pts = seriesForChart().map((p) => ({ ...p, _t: new Date(p.t).getTime() }));
   const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" });
   host.replaceChildren(root);
-  const tc = charts.temp;
   if (W <= pad.l + pad.r || H <= pad.t + pad.b) { charts.fan = null; return; }
   if (!tc || !pts.some((p) => p.fan_pct != null)) {
     const t = svg("text", { x: W / 2, y: H / 2 + 4, "text-anchor": "middle", class: "empty" });
@@ -539,6 +714,18 @@ function onHover(ev) {
   if (p.pit_f != null) row("lk-pit", "Pit", fmtTemp(p.pit_f, 1) + deg());
   if (p.setpoint_f != null) row("lk-set", "Set point", fmtTemp(p.setpoint_f) + deg());
   if (p.fan_pct != null) row("lk-fan", "Fan", Math.round(p.fan_pct) + "%");
+  // The estimate at that time, from the time-left line.
+  const tc2 = charts.temp;
+  tc2.trendDot.setAttribute("visibility", "hidden");
+  if (tc2.yr && tc2.trend.length) {
+    const tp = nearest(tc2.trend, p._t);
+    if (Math.abs(tp._t - p._t) <= 3 * 60e3) {
+      row("lk-trend", "Est. done", fmtClock(tp.eta));
+      tip.append(el("div", { class: "muted" }, `likely ${fmtRange(tp.lo, tp.hi)}`));
+      tc2.trendDot.setAttribute("cx", tc2.xs(tp._t)); tc2.trendDot.setAttribute("cy", tc2.yr(tp.eta));
+      tc2.trendDot.setAttribute("visibility", "visible");
+    }
+  }
   if (p.lid_open) tip.append(el("div", { class: "warn-text" }, "Lid open"));
   const pt = new Date(p.t).getTime();
   const sps = (ui.past ? ui.past.spritzes : ui.state && ui.state.spritzes) || [];
@@ -561,6 +748,7 @@ function hideHover() {
     if (!c) continue;
     c.cross.setAttribute("visibility", "hidden");
     for (const [dot] of c.dots) dot.setAttribute("visibility", "hidden");
+    if (c.trendDot) c.trendDot.setAttribute("visibility", "hidden");
   }
 }
 
@@ -792,6 +980,10 @@ function updatePlan() {
       box.append(document.createTextNode("Estimated cook: "), el("strong", {}, fmtDur(e.remaining_s)));
       box.append(el("br"), document.createTextNode(`Likely ${fmtDur(e.p10_s)} to ${fmtDur(e.p90_s)}. If you start now, done around ${fmtClock(e.eta)}.`));
       if (e.stall_expected_min > 0) box.append(el("br"), document.createTextNode(`Includes about ${fmtDur(e.stall_expected_min * 60)} of stall.`));
+      if (pullOf(e) != null) {
+        box.append(el("br"), document.createTextNode("Pull at "), el("strong", {}, `${fmtTemp(e.pull_f)}${deg()}`),
+          document.createTextNode(`: it should coast about ${fmtDelta(e.carryover_f)}${deg()} to ${fmtTemp(e.final_f)}${deg()} while resting.`));
+      }
       for (const w of e.warnings || []) box.append(el("br"), el("span", { class: "warn-text" }, w));
     } catch (err) {
       box.textContent = err.message;
@@ -894,9 +1086,10 @@ $("unit-c").addEventListener("click", () => setUnit("C"));
 // Live updates
 
 async function refresh() {
-  const [state, series] = await Promise.all([api("GET", "/api/state"), api("GET", "/api/series")]);
+  const [state, series, preds] = await Promise.all([api("GET", "/api/state"), api("GET", "/api/series"), api("GET", "/api/predictions")]);
   ui.state = state;
   ui.series = series || [];
+  ui.preds = preds || [];
   renderTiles(); renderSide(); drawCharts();
 }
 
@@ -926,6 +1119,11 @@ function connect() {
       const cut = Date.now() - 3 * 3600e3;
       while (ui.series.length && new Date(ui.series[0].t).getTime() < cut && ui.state && ui.state.source !== "sim") ui.series.shift();
     }
+  });
+  es.addEventListener("prediction", (ev) => {
+    const p = JSON.parse(ev.data);
+    const last = ui.preds[ui.preds.length - 1];
+    if (!last || new Date(p.t).getTime() > new Date(last.t).getTime()) ui.preds.push(p);
   });
   es.onerror = () => {
     $("conn").className = "pill pill-off";
@@ -965,6 +1163,14 @@ function setExpanded(on) {
     document.exitFullscreen().catch(() => {});
   }
 }
+function setTrend(on) {
+  ui.trend = on;
+  localStorage.setItem("mise.trend", on ? "1" : "0");
+  $("btn-trend").setAttribute("aria-pressed", String(on));
+  drawCharts();
+}
+setTrend(ui.trend);
+$("btn-trend").addEventListener("click", () => setTrend(!ui.trend));
 $("btn-expand").addEventListener("click", () => setExpanded(!$("chart-card").classList.contains("expanded")));
 $("btn-probe-detail").addEventListener("click", () => setProbeDetail(!ui.probeDetail));
 $("pd-close").addEventListener("click", () => { setProbeDetail(false); $("btn-probe-detail").focus(); });

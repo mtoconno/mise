@@ -26,8 +26,17 @@ type CookHistory struct {
 	Spritzes        []time.Time
 }
 
+// AnalysisVersion changes whenever Analyze measures something new or
+// differently; analyses saved by an older version are redone.
+//
+//	2: the post-stall heating factor; wrap and post-stall divided out of k.
+//	3: carryover measured from the rest; heating fitted up to the target only.
+//	4: carryover for every cut, low-and-slow ones included.
+const AnalysisVersion = 4
+
 // CookAnalysis is what was learned from one completed cook.
 type CookAnalysis struct {
+	Version         int     `json:"version,omitempty"`
 	KMinutes        float64 `json:"k_minutes"` // fitted heating coefficient (tau at 140F per weight^alpha)
 	Gamma           float64 `json:"gamma"`     // fitted slow-down of heating per F
 	FitPoints       int     `json:"fit_points"`
@@ -41,14 +50,44 @@ type CookAnalysis struct {
 	SpritzCount    int       `json:"spritz_count"`
 	SpritzCosts    []float64 `json:"spritz_costs,omitempty"` // measured minutes lost per spritz
 	SpritzEveryMin float64   `json:"spritz_every_min"`
+	// PostStallFactor is how this cook's heating time constant after the
+	// stall compared with before it; 0 when it couldn't be measured.
+	PostStallFactor float64 `json:"post_stall_factor,omitempty"`
+	// Carryover, when the probe stayed in through the rest: the rise seen
+	// and the coefficient it implies (see carryover.go); 0 when not seen.
+	CarryoverC     float64 `json:"carryover_c,omitempty"`
+	CarryoverRiseF float64 `json:"carryover_rise_f,omitempty"`
 }
+
+// postStallGrid is the set of post-stall factors Analyze tries.
+var postStallGrid = func() []float64 {
+	var out []float64
+	for x := math.Log(0.4); x <= math.Log(2.5)+1e-9; x += math.Log(2.5/0.4) / 16 {
+		out = append(out, math.Exp(x))
+	}
+	return out
+}()
 
 // Analyze refits the physics model to a completed cook.
 func Analyze(c CookHistory) (CookAnalysis, bool) {
 	p, _ := Lookup(c.Meat)
-	var a CookAnalysis
+	a := CookAnalysis{Version: AnalysisVersion}
 	a.ActualMinutes = c.TargetReachedAt.Sub(c.StartedAt).Minutes()
-	bins := trimWarmup(toBins(c.Samples, 0))
+	if p.CarryoverC > 0 {
+		if r, ok := detectRest(c.Samples, c.TargetF-maxCarryoverF-3); ok {
+			if a.CarryoverC = measuredCarryover(r); a.CarryoverC > 0 {
+				a.CarryoverRiseF = r.rise()
+			}
+		}
+	}
+	// Heating is what happened up to the target; after it the meat sat in
+	// the pit or rested, which is not heating toward anything.
+	heat := c.Samples
+	if !c.TargetReachedAt.IsZero() {
+		k := sort.Search(len(heat), func(i int) bool { return heat[i].T.After(c.TargetReachedAt) })
+		heat = heat[:k]
+	}
+	bins := trimWarmup(toBins(heat, 0))
 	if len(bins) < 30 || a.ActualMinutes <= 0 {
 		return a, false
 	}
@@ -71,7 +110,7 @@ func Analyze(c CookHistory) (CookAnalysis, bool) {
 	tau0 := tauFor(p, p.KMinutes, c.WeightLb)
 	// Locate the stall once, so every gamma below is scored on exactly the
 	// same readings (comparable residuals).
-	_, s, e := fitAndDetect(bins, p, c.TargetF, DefaultParams(p).Gamma, 1/tau0, 10/tau0, c.Spritzes, time.Time{}, 0)
+	_, s, e := fitAndDetect(bins, p, c.TargetF, DefaultParams(p).Gamma, 1/tau0, 10/tau0, c.Spritzes, time.Time{}, 0, tauMods{wrappedAt: c.WrappedAt})
 	ex := exclusion{before: bins[0].t.Add(time.Duration(math.Max(30, 0.12*tau0) * float64(time.Minute)))}
 	switch {
 	case s != nil:
@@ -82,35 +121,46 @@ func Analyze(c CookHistory) (CookAnalysis, bool) {
 	case p.Stall:
 		ex.loF, ex.hiF = p.StallStartF-5, p.StallEndF+5
 	}
-	// k describes unwrapped heating (Run applies the wrap speed-up), so
-	// measure it before the wrap when there is enough data for that.
-	if c.WrappedAt != nil {
-		ex.after = *c.WrappedAt
-	}
+	// k describes baseline heating: unwrapped and before the stall. The
+	// wrap speed-up and the post-stall factor are divided out of the fit.
 	fb := bridgeDips(bins, c.Spritzes)
-	search := func(ex exclusion) (fitResult, float64) {
-		var fit fitResult
-		bestG, best := 0.0, math.Inf(1)
-		for g := 0.0; g <= maxGamma+1e-9; g += 0.0005 {
-			f := fitTheta(fb, c.TargetF, g, 1/tau0, 10/tau0, ex, time.Time{}, 0)
+	// The post-stall factor needs a complete stall with a good stretch of
+	// heating after it; otherwise it stays at 1 and isn't learned from.
+	posts := []float64{1}
+	if s != nil && e != nil {
+		after := 0
+		for _, b := range fb {
+			if b.t.After(e.Add(10*time.Minute)) && b.core < c.TargetF {
+				after++
+			}
+		}
+		if after >= 30 {
+			posts = postStallGrid
+		}
+	}
+	var fit fitResult
+	var g, post float64
+	best := math.Inf(1)
+	for _, r := range posts {
+		mods := tauMods{postStall: r, wrappedAt: c.WrappedAt}
+		mult := func(x, y bin) float64 { return mods.at(x, e != nil && !x.t.Before(*e)) }
+		for gg := 0.0; gg <= maxGamma+1e-9; gg += 0.0005 {
+			f := fitTheta(fb, c.TargetF, gg, 1/tau0, 10/tau0, ex, time.Time{}, 0, mult)
 			if f.n < 20 || f.sw == 0 {
 				continue
 			}
 			if score := f.sse / f.sw; score < best {
-				best, fit, bestG = score, f, g
+				best, fit, g, post = score, f, gg, r
 			}
 		}
-		return fit, bestG
-	}
-	fit, g := search(ex)
-	if fit.n < 20 && !ex.after.IsZero() {
-		ex.after = time.Time{} // wrapped early: use the whole cook
-		fit, g = search(ex)
 	}
 	if fit.n < 20 {
 		return a, false
 	}
 	a.Gamma = g
+	if len(posts) > 1 {
+		a.PostStallFactor = post
+	}
 	tau := 1 / fit.theta
 	a.KMinutes = tau / math.Pow(math.Max(c.WeightLb, 0.5), p.Alpha)
 	a.FitPoints = fit.n
@@ -166,8 +216,23 @@ func Learn(meat string, cooks []LearnInput, prior Params) Params {
 	var sw, sSum float64
 	var ss, sws []float64
 	var gw, gSum float64
+	var pw, pSum float64
+	var cw, cSum float64
 	for i, c := range cooks {
 		w := math.Pow(0.5, float64(i)/20)
+		if r := c.Analysis.CarryoverC; p.CarryoverC > 0 && r > 0 {
+			cSum += w * math.Log(r)
+			cw += w
+		}
+		if r := c.Analysis.PostStallFactor; p.Stall && r > 0 {
+			pSum += w * math.Log(r)
+			pw += w
+		}
+		// A cook with little usable heating data (a short or patchy log)
+		// says less about k and gamma than a long clean one.
+		if n := float64(c.Analysis.FitPoints); n > 0 {
+			w *= n / (n + 30)
+		}
 		if c.Analysis.KMinutes > 0 {
 			gSum += w * c.Analysis.Gamma
 			gw += w
@@ -198,6 +263,12 @@ func Learn(meat string, cooks []LearnInput, prior Params) Params {
 	}
 	if gw > 0 {
 		out.Gamma = clamp((n0*def.Gamma+gSum)/(n0+gw), 0, maxGamma)
+	}
+	if pw > 0 {
+		out.PostStallFactor = clamp(math.Exp((n0*math.Log(def.PostStall())+pSum)/(n0+pw)), 0.4, 2.5)
+	}
+	if cw > 0 {
+		out.CarryoverC = clamp(math.Exp((n0*math.Log(def.Carry(p))+cSum)/(n0+cw)), minCarryoverC, maxCarryoverC)
 	}
 	if sw > 0 {
 		ls0 := math.Log(def.StallMinutes)
@@ -281,9 +352,13 @@ func Learn(meat string, cooks []LearnInput, prior Params) Params {
 // coefficient and stall length to each cut's default, the shift in heating
 // slow-down, and your spritzing habit. The zero value means "no evidence".
 type AnimalFactors struct {
-	KLog          float64 `json:"k_log"`
-	StallLog      float64 `json:"stall_log"`
-	GammaDelta    float64 `json:"gamma_delta"`
+	KLog       float64 `json:"k_log"`
+	StallLog   float64 `json:"stall_log"`
+	GammaDelta float64 `json:"gamma_delta"`
+	PostLog    float64 `json:"post_log"` // log of the post-stall factor
+	// CarryLog: log of how your rests compare with the default carryover
+	// (resting habits: tented or not, board or pan).
+	CarryLog      float64 `json:"carry_log,omitempty"`
 	SpritzMinutes float64 `json:"spritz_minutes"`
 	SpritzEvery   float64 `json:"spritz_every"`
 	SpritzShare   float64 `json:"spritz_share"`
@@ -296,7 +371,7 @@ type AnimalFactors struct {
 func LearnAnimal(cooks []LearnInput) AnimalFactors {
 	const n0 = 3.0
 	var af AnimalFactors
-	var kw, ks, sw, ss, gw, gs float64
+	var kw, ks, sw, ss, gw, gs, pw, ps, cw, cs float64
 	var all []LearnInput
 	for i, c := range cooks {
 		p, _ := Lookup(c.History.Meat)
@@ -313,11 +388,21 @@ func LearnAnimal(cooks []LearnInput) AnimalFactors {
 			ss += w * math.Log(a.StallRefMinutes/def.StallMinutes)
 			sw += w
 		}
+		if p.Stall && a.PostStallFactor > 0 {
+			ps += w * math.Log(a.PostStallFactor)
+			pw += w
+		}
+		if p.CarryoverC > 0 && a.CarryoverC > 0 {
+			cs += w * math.Log(a.CarryoverC/p.CarryoverC)
+			cw += w
+		}
 		all = append(all, c)
 	}
 	af.KLog = ks / (n0 + kw)
 	af.StallLog = ss / (n0 + sw)
 	af.GammaDelta = gs / (n0 + gw)
+	af.PostLog = ps / (n0 + pw)
+	af.CarryLog = cs / (n0 + cw)
 	if len(all) > 0 {
 		// Spritzing is a habit of yours more than a property of the cut.
 		hab := Learn("other", all, DefaultParams(presetByID["other"]))
@@ -337,6 +422,10 @@ func PriorFor(p Preset, af AnimalFactors) Params {
 	prm.KMinutes *= math.Exp(af.KLog)
 	if p.Stall {
 		prm.StallMinutes *= math.Exp(af.StallLog)
+		prm.PostStallFactor = clamp(math.Exp(af.PostLog), 0.4, 2.5)
+	}
+	if p.CarryoverC > 0 {
+		prm.CarryoverC = clamp(p.CarryoverC*math.Exp(af.CarryLog), minCarryoverC, maxCarryoverC)
 	}
 	prm.Gamma = clamp(prm.Gamma+af.GammaDelta, 0, maxGamma)
 	if af.SpritzMinutes > 0 {

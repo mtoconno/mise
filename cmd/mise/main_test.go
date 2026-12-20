@@ -1,9 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/mtoconno/mise/internal/store"
 )
 
 func TestBasicAuth(t *testing.T) {
@@ -57,5 +63,32 @@ func TestPortOf(t *testing.T) {
 		if got := portOf(in); got != want {
 			t.Errorf("portOf(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestCalibrationRows(t *testing.T) {
+	start := time.Date(2026, 6, 1, 8, 0, 0, 0, time.UTC)
+	done := start.Add(10 * time.Hour)
+	c := store.Cook{ID: 1, Meat: "brisket", StartedAt: start, TargetReachedAt: &done}
+	// At 50% (5 h in, 5 h left) the estimate said 6 h, range 4-7 h: +20%, inside.
+	// At 75% (2.5 h left) it said 1 h, range 0.5-1.5 h: -60%, outside.
+	ps := []store.Prediction{
+		{T: start.Add(5*time.Hour + 3*time.Minute), RemainingS: 6 * 3600, P10S: 4 * 3600, P90S: 7 * 3600},
+		{T: start.Add(7*time.Hour + 30*time.Minute), RemainingS: 3600, P10S: 1800, P90S: 5400},
+	}
+	rows := calibrationRows([]store.Cook{c}, map[int64][]store.Prediction{1: ps})
+	if len(rows) != 2 {
+		t.Fatalf("want rows at 50%% and 75%% only (none near 25%% or 90%%), got %d", len(rows))
+	}
+	if r := rows[0]; r.frac != 0.5 || math.Abs(r.errPct-20) > 2 || !r.inside {
+		t.Errorf("50%%: %+v", r)
+	}
+	if r := rows[1]; r.frac != 0.75 || math.Abs(r.errPct+60) > 1 || r.inside {
+		t.Errorf("75%%: %+v", r)
+	}
+	var buf bytes.Buffer
+	writeCalibration(&buf, []store.Cook{c}, map[int64][]store.Prediction{1: ps})
+	if out := buf.String(); !strings.Contains(out, "1 of 1 (100%)") || !strings.Contains(out, "0 of 1 (0%)") {
+		t.Errorf("summary missing coverage:\n%s", buf.String())
 	}
 }
