@@ -59,35 +59,6 @@ func TestLidOpeningInsideAStretchIsSkipped(t *testing.T) {
 	}
 }
 
-// When the probe's own prediction and the model disagree, the likely range
-// should cover both rather than just shift with the blend.
-func TestDeviceDisagreementWidensTheRange(t *testing.T) {
-	p, _ := Lookup("prime_rib") // no stall: the device prediction is used throughout
-	c, _ := synthCook("prime_rib", 8, 225, p.KMinutes, 0, 3)
-	now := c.StartedAt.Add(c.TargetReachedAt.Sub(c.StartedAt) / 2)
-	var upto []Sample
-	for _, s := range c.Samples {
-		if s.T.After(now) {
-			break
-		}
-		upto = append(upto, s)
-	}
-	in := Input{
-		Profile: Profile{Meat: c.Meat, WeightLb: 8, TargetF: c.TargetF, PitF: 225, StartedAt: c.StartedAt},
-		Samples: upto, Now: now, Params: DefaultParams(p),
-	}
-	model := Run(in)
-	in.Device = &DevicePrediction{Seconds: int(3 * model.RemainingS), SetPointF: c.TargetF, Predicting: true}
-	device := float64(in.Device.Seconds)
-	e := Run(in)
-	if e.P10S > model.RemainingS || e.P90S < device {
-		t.Errorf("range %.0f-%.0f min should cover the model (%.0f) and the probe (%.0f)", e.P10S/60, e.P90S/60, model.RemainingS/60, device/60)
-	}
-	if e.RemainingS <= model.RemainingS || e.RemainingS >= device {
-		t.Errorf("blend %.0f min should sit between them", e.RemainingS/60)
-	}
-}
-
 // The post-stall factor comes out near 1 for cooks whose heating doesn't
 // change after the stall, and below 1 for slab cooks, whose dried surface
 // heats faster afterwards.

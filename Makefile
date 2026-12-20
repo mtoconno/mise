@@ -1,4 +1,4 @@
-.PHONY: run sim build test docker docker-up docker-down backup
+.PHONY: run sim build test retrain docker docker-up docker-down backup
 
 BIN := bin/mise
 
@@ -16,6 +16,11 @@ build:
 test:
 	go vet ./...
 	go test ./...
+
+# Relearn the model from your cook history (mise also does this on its own
+# when a cook is finished or deleted). Restart a running dashboard after.
+retrain:
+	go run ./cmd/mise retrain
 
 docker:
 	docker build -t mise:latest .

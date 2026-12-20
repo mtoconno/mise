@@ -147,23 +147,26 @@ const (
 
 // Cook is a cook session.
 type Cook struct {
-	ID               int64                   `json:"id"`
-	Name             string                  `json:"name"`
-	Meat             string                  `json:"meat"`
-	WeightLb         float64                 `json:"weight_lb"`
-	TargetF          float64                 `json:"target_f"`
-	PitF             float64                 `json:"pit_f"`
-	ProbeSerial      string                  `json:"probe_serial"`
-	Source           string                  `json:"source"`
-	Status           string                  `json:"status"`
-	Notes            string                  `json:"notes"`
-	StartedAt        time.Time               `json:"started_at"`
-	WrappedAt        *time.Time              `json:"wrapped_at,omitempty"`
-	TargetReachedAt  *time.Time              `json:"target_reached_at,omitempty"`
-	EndedAt          *time.Time              `json:"ended_at,omitempty"`
-	InitialEstimateS *float64                `json:"initial_estimate_s,omitempty"`
-	Carryover        bool                    `json:"carryover"` // end at the pull temperature
-	Analysis         *estimator.CookAnalysis `json:"analysis,omitempty"`
+	ID               int64      `json:"id"`
+	Name             string     `json:"name"`
+	Meat             string     `json:"meat"`
+	WeightLb         float64    `json:"weight_lb"`
+	TargetF          float64    `json:"target_f"`
+	PitF             float64    `json:"pit_f"`
+	ProbeSerial      string     `json:"probe_serial"`
+	Source           string     `json:"source"`
+	Status           string     `json:"status"`
+	Notes            string     `json:"notes"`
+	StartedAt        time.Time  `json:"started_at"`
+	WrappedAt        *time.Time `json:"wrapped_at,omitempty"`
+	TargetReachedAt  *time.Time `json:"target_reached_at,omitempty"`
+	EndedAt          *time.Time `json:"ended_at,omitempty"`
+	InitialEstimateS *float64   `json:"initial_estimate_s,omitempty"`
+	Carryover        bool       `json:"carryover"` // end at the pull temperature
+	// SkipLearning keeps a cook out of the model (set when importing
+	// someone else's cook without -learn). Fixed at creation.
+	SkipLearning bool                    `json:"skip_learning,omitempty"`
+	Analysis     *estimator.CookAnalysis `json:"analysis,omitempty"`
 }
 
 // Profile returns the estimator profile for this cook.
@@ -175,7 +178,7 @@ func (c *Cook) Profile() estimator.Profile {
 }
 
 const cookCols = `id, name, meat, weight_lb, target_f, pit_f, probe_serial, source, status, notes,
-	started_at, wrapped_at, target_reached_at, ended_at, initial_estimate_s, analysis_json, carryover`
+	started_at, wrapped_at, target_reached_at, ended_at, initial_estimate_s, analysis_json, carryover, skip_learning`
 
 func scanCook(row interface{ Scan(...any) error }) (*Cook, error) {
 	var c Cook
@@ -184,7 +187,7 @@ func scanCook(row interface{ Scan(...any) error }) (*Cook, error) {
 	var initial sql.NullFloat64
 	var analysis sql.NullString
 	err := row.Scan(&c.ID, &c.Name, &c.Meat, &c.WeightLb, &c.TargetF, &c.PitF, &c.ProbeSerial,
-		&c.Source, &c.Status, &c.Notes, &started, &wrapped, &reached, &ended, &initial, &analysis, &c.Carryover)
+		&c.Source, &c.Status, &c.Notes, &started, &wrapped, &reached, &ended, &initial, &analysis, &c.Carryover, &c.SkipLearning)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -262,6 +265,64 @@ func (s *Store) UpdateCook(ctx context.Context, c *Cook) error {
 	return err
 }
 
+// ImportedCook is a whole cook to add at once (see ImportCook).
+type ImportedCook struct {
+	Cook        Cook
+	Readings    []Reading
+	Predictions []Prediction
+	Spritzes    []time.Time
+}
+
+// ImportCook adds a finished cook with all its data in one transaction, so
+// thousands of readings go in quickly and a failed import leaves nothing
+// behind. An "active" cook is stored as completed (only the live cook may
+// be active). It sets c.Cook.ID.
+func (s *Store) ImportCook(ctx context.Context, ic *ImportedCook) error {
+	c := &ic.Cook
+	if c.Status != StatusDiscarded {
+		c.Status = StatusCompleted
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `INSERT INTO cooks
+		(name, meat, weight_lb, target_f, pit_f, probe_serial, source, status, notes, started_at,
+		 wrapped_at, target_reached_at, ended_at, initial_estimate_s, carryover, skip_learning)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.Name, c.Meat, c.WeightLb, c.TargetF, c.PitF, c.ProbeSerial, c.Source, c.Status, c.Notes, ms(c.StartedAt),
+		msPtr(c.WrappedAt), msPtr(c.TargetReachedAt), msPtr(c.EndedAt), c.InitialEstimateS, c.Carryover, c.SkipLearning)
+	if err != nil {
+		return err
+	}
+	if c.ID, err = res.LastInsertId(); err != nil {
+		return err
+	}
+	for _, r := range ic.Readings {
+		if err := addReading(ctx, tx, c.ID, r); err != nil {
+			return err
+		}
+	}
+	for _, p := range ic.Predictions {
+		if err := addPrediction(ctx, tx, c.ID, p); err != nil {
+			return err
+		}
+	}
+	for _, t := range ic.Spritzes {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO cook_events (cook_id, ts, kind) VALUES (?, ?, ?)`, c.ID, ms(t), EventSpritz); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// FindCook returns the cook of this meat that started at this moment (to the
+// millisecond), or ErrNotFound: used to spot a cook imported twice.
+func (s *Store) FindCook(ctx context.Context, meat string, startedAt time.Time) (*Cook, error) {
+	return scanCook(s.db.QueryRowContext(ctx, `SELECT `+cookCols+` FROM cooks WHERE meat = ? AND started_at = ?`, meat, ms(startedAt)))
+}
+
 // DeleteCook removes a cook and its data.
 func (s *Store) DeleteCook(ctx context.Context, id int64) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM cooks WHERE id = ?`, id)
@@ -271,7 +332,7 @@ func (s *Store) DeleteCook(ctx context.Context, id int64) error {
 // LearnableCooks returns completed cooks of a meat type that reached their
 // target, newest first.
 func (s *Store) LearnableCooks(ctx context.Context, meat string, includeSim bool) ([]Cook, error) {
-	q := `SELECT ` + cookCols + ` FROM cooks WHERE status = 'completed' AND meat = ? AND target_reached_at IS NOT NULL`
+	q := `SELECT ` + cookCols + ` FROM cooks WHERE status = 'completed' AND meat = ? AND target_reached_at IS NOT NULL AND skip_learning = 0`
 	if !includeSim {
 		q += ` AND source != 'sim'`
 	}
@@ -310,8 +371,17 @@ type Reading struct {
 	Probes map[string]float64 `json:"probes,omitempty"`
 }
 
+// execer is a database or a transaction.
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
 // AddReading stores a data point.
 func (s *Store) AddReading(ctx context.Context, cookID int64, r Reading) error {
+	return addReading(ctx, s.db, cookID, r)
+}
+
+func addReading(ctx context.Context, db execer, cookID int64, r Reading) error {
 	var probes any // NULL unless several probes
 	if len(r.Probes) > 0 {
 		b, err := json.Marshal(r.Probes)
@@ -320,7 +390,7 @@ func (s *Store) AddReading(ctx context.Context, cookID int64, r Reading) error {
 		}
 		probes = string(b)
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO readings
+	_, err := db.ExecContext(ctx, `INSERT OR REPLACE INTO readings
 		(cook_id, ts, pit_f, core_f, surface_f, ambient_f, setpoint_f, fan_pct, lid_open, probes_json)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		cookID, ms(r.T), r.PitF, r.CoreF, r.SurfaceF, r.AmbientF, r.SetpointF, r.FanPct, r.LidOpen, probes)
@@ -379,8 +449,10 @@ func Samples(rs []Reading) []estimator.Sample {
 // ---------------------------------------------------------------------------
 // Predictions
 
-// Prediction is a stored estimate snapshot, used to measure and improve
-// accuracy.
+// Prediction is a snapshot of both predictions, taken once a minute: mise's
+// estimate (as shown, and its uncorrected model) and, recorded separately,
+// the Combustion probe's own prediction with the temperature it counts down
+// to. Used to compare the two and to learn mise's self-correction.
 type Prediction struct {
 	T                time.Time `json:"t"`
 	CoreF            float64   `json:"core_f"`
@@ -391,20 +463,33 @@ type Prediction struct {
 	P90S             float64   `json:"p90_s"`
 	ModelRemainingS  float64   `json:"model_remaining_s"`
 	DeviceRemainingS *float64  `json:"device_remaining_s,omitempty"`
+	DeviceSetPointF  *float64  `json:"device_set_point_f,omitempty"`
+	DeviceState      string    `json:"device_state,omitempty"`
 }
 
 // AddPrediction stores an estimate snapshot.
 func (s *Store) AddPrediction(ctx context.Context, cookID int64, p Prediction) error {
-	_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO predictions
-		(cook_id, ts, core_f, progress, phase, remaining_s, p10_s, p90_s, model_remaining_s, device_remaining_s)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		cookID, ms(p.T), p.CoreF, p.Progress, p.Phase, p.RemainingS, p.P10S, p.P90S, p.ModelRemainingS, p.DeviceRemainingS)
+	return addPrediction(ctx, s.db, cookID, p)
+}
+
+func addPrediction(ctx context.Context, db execer, cookID int64, p Prediction) error {
+	var state any
+	if p.DeviceState != "" {
+		state = p.DeviceState
+	}
+	_, err := db.ExecContext(ctx, `INSERT OR REPLACE INTO predictions
+		(cook_id, ts, core_f, progress, phase, remaining_s, p10_s, p90_s, model_remaining_s,
+		 device_remaining_s, device_set_point_f, device_state)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		cookID, ms(p.T), p.CoreF, p.Progress, p.Phase, p.RemainingS, p.P10S, p.P90S, p.ModelRemainingS,
+		p.DeviceRemainingS, p.DeviceSetPointF, state)
 	return err
 }
 
 // Predictions returns a cook's estimate snapshots in time order.
 func (s *Store) Predictions(ctx context.Context, cookID int64) ([]Prediction, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT ts, core_f, progress, phase, remaining_s, p10_s, p90_s, model_remaining_s, device_remaining_s
+	rows, err := s.db.QueryContext(ctx, `SELECT ts, core_f, progress, phase, remaining_s, p10_s, p90_s, model_remaining_s,
+		device_remaining_s, device_set_point_f, device_state
 		FROM predictions WHERE cook_id = ? ORDER BY ts`, cookID)
 	if err != nil {
 		return nil, err
@@ -414,15 +499,32 @@ func (s *Store) Predictions(ctx context.Context, cookID int64) ([]Prediction, er
 	for rows.Next() {
 		var p Prediction
 		var ts int64
-		var dev sql.NullFloat64
-		if err := rows.Scan(&ts, &p.CoreF, &p.Progress, &p.Phase, &p.RemainingS, &p.P10S, &p.P90S, &p.ModelRemainingS, &dev); err != nil {
+		var dev, sp sql.NullFloat64
+		var state sql.NullString
+		if err := rows.Scan(&ts, &p.CoreF, &p.Progress, &p.Phase, &p.RemainingS, &p.P10S, &p.P90S, &p.ModelRemainingS,
+			&dev, &sp, &state); err != nil {
 			return nil, err
 		}
 		p.T = fromMS(ts)
 		p.DeviceRemainingS = nullFloat(dev)
+		p.DeviceSetPointF = nullFloat(sp)
+		p.DeviceState = state.String
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// Records converts stored snapshots for the estimator (scoring, learning).
+func Records(ps []Prediction) []estimator.PredictionRecord {
+	out := make([]estimator.PredictionRecord, len(ps))
+	for i, p := range ps {
+		out[i] = estimator.PredictionRecord{
+			T: p.T, Phase: p.Phase, Progress: p.Progress, CoreF: p.CoreF,
+			RemainingS: p.RemainingS, ModelRemainingS: p.ModelRemainingS,
+			DeviceRemainingS: p.DeviceRemainingS, DeviceSetPointF: p.DeviceSetPointF,
+		}
+	}
+	return out
 }
 
 // ---------------------------------------------------------------------------

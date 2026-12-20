@@ -86,6 +86,8 @@ h3.sub-title { font-size: 13px; font-weight: 600; color: var(--text-secondary); 
 .seg-btn.on { background: var(--surface-2); color: var(--text-primary); font-weight: 600; }
 
 .banner { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--border); }
+.banner-actions { display: flex; gap: 8px; }
+a.btn { text-decoration: none; display: inline-flex; align-items: center; }
 
 .tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.5fr); gap: 16px; }
 .tile, .card { background: var(--surface-1); border: 1px solid var(--card-border); border-radius: 12px; padding: 16px; }
@@ -108,15 +110,25 @@ h3.sub-title { font-size: 13px; font-weight: 600; color: var(--text-secondary); 
 .grid { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; align-items: start; }
 .side { display: grid; gap: 16px; }
 .card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
-.legend { display: flex; gap: 14px; font-size: 13px; color: var(--text-strong); }
-.legend span { display: inline-flex; align-items: center; gap: 6px; }
-.lk { display: inline-block; width: 16px; height: 0; border-top: 2px solid; }
+.legend { display: flex; flex-wrap: wrap; gap: 2px; font-size: 13px; color: var(--text-strong); }
+/* Each legend item is a toggle for its line. */
+.lg {
+  font: inherit; color: inherit; display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 5px; border: 0; border-radius: 6px; background: none; cursor: pointer;
+}
+.lg:hover { background: var(--surface-2); }
+.lg:focus-visible { outline: 2px solid var(--series-meat); outline-offset: 1px; }
+.lg[aria-pressed="false"] { color: var(--text-secondary); text-decoration: line-through; }
+.lg[aria-pressed="false"] .lk, .lg[aria-pressed="false"] .lk-spritz { opacity: .3; }
+.lg[hidden] { display: none; }
+.lk { display: inline-block; width: 14px; height: 0; border-top: 2px solid; }
 .lk-meat { border-color: var(--series-meat); }
 .lk-pit { border-color: var(--series-pit); }
 .lk-set { border-color: var(--series-pit); border-top-style: dashed; opacity: .6; }
 .lk-fan { border-color: var(--series-fan); }
 .lk-target { border-color: var(--text-secondary); border-top-style: dashed; }
 .lk-trend { border-color: var(--text-strong); }
+.lk-device { border-color: var(--text-strong); border-top-style: dashed; opacity: .65; }
 .lk-pull { border-color: var(--text-secondary); border-top-style: dotted; border-top-width: 3px; }
 
 .chart-card { position: relative; }
@@ -132,6 +144,11 @@ h3.sub-title { font-size: 13px; font-weight: 600; color: var(--text-secondary); 
 .chart .line-target { stroke: var(--text-secondary); stroke-dasharray: 5 4; stroke-width: 1.5; }
 .chart .line-trend { stroke: var(--text-strong); stroke-width: 1.75; opacity: .85; }
 .chart .dot-trend { fill: var(--text-strong); stroke: var(--surface-1); stroke-width: 2; }
+/* The Combustion probe's own finish-time line: same ink, long dashes, fainter. */
+.chart .line-device { stroke: var(--text-strong); stroke-width: 1.5; stroke-dasharray: 9 4; opacity: .6; }
+.chart .dot-device { fill: var(--surface-1); stroke: var(--text-strong); stroke-width: 2; }
+/* A past cook's real finish time, on the finish-time axis. */
+.chart .line-actual { stroke: var(--text-strong); stroke-width: 2; stroke-linecap: round; }
 .chart .axis-title { font-style: italic; }
 .chart .line-name { paint-order: stroke; stroke: var(--surface-1); stroke-width: 3px; stroke-linejoin: round; }
 .chart .line-pull { stroke: var(--text-secondary); stroke-dasharray: 1.5 3; stroke-width: 2; stroke-linecap: round; }
@@ -161,6 +178,12 @@ th, td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: l
 th { color: var(--text-secondary); font-weight: 600; position: sticky; top: 0; background: var(--surface-1); }
 table.history tbody tr { cursor: pointer; }
 table.history tbody tr:hover { background: var(--surface-2); }
+table.acc th, table.acc td { padding: 5px 0 5px 8px; }
+table.acc th:first-child { padding-left: 0; }
+table.acc tbody th { color: var(--text-secondary); font-weight: 400; position: static; }
+table.acc tbody tr:last-child > * { border-bottom: 0; }
+table.acc thead th { position: static; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
 form { display: grid; gap: 10px; }
 label { display: grid; gap: 4px; font-size: 13px; color: var(--text-secondary); }
@@ -197,7 +220,6 @@ input:focus, select:focus, .btn:focus-visible { outline: 2px solid var(--series-
 }
 @media (max-width: 560px) {
   .tile-value, .tile-value.hero { font-size: 34px; }
-  .legend { display: none; }
 }
 
 /* Spritz: an annotation, not a series, so it wears neutral inks. */
@@ -235,10 +257,8 @@ input:focus, select:focus, .btn:focus-visible { outline: 2px solid var(--series-
 .actions-end { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
 
 /* Full-screen chart. */
-.head-right { display: flex; align-items: center; gap: 16px; }
+.head-right { display: flex; align-items: center; gap: 12px; }
 .btn-small { font-size: 13px; padding: 5px 10px; display: inline-flex; align-items: center; gap: 6px; }
-.btn-toggle[aria-pressed="false"] { color: var(--text-secondary); box-shadow: none; }
-.btn-toggle[aria-pressed="true"] { background: var(--surface-2); border-color: var(--border-strong); }
 .ico { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .ico-collapse, .chart-card.expanded .ico-expand, .tile.is-open .ico-expand { display: none; }
 .chart-card.expanded .ico-collapse, .tile.is-open .ico-collapse { display: inline; }

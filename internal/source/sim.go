@@ -52,6 +52,9 @@ type Sim struct {
 	pulled   bool
 	pulledAt time.Time
 	restBank float64
+	// The probe's own prediction is filtered on the device: its error
+	// drifts slowly (log-scale, about 5% typical) rather than jumping.
+	devErr float64
 }
 
 const (
@@ -297,7 +300,10 @@ func (s *Sim) step(now time.Time) []telemetry.Reading {
 	}
 	if s.cooking && !s.pulled && now.Sub(s.insertAt) > 10*time.Minute && s.coreF < s.endF() {
 		// The probe's own prediction does not know about the stall.
-		secs := s.trueRemainingMinutes(false) * 60 * math.Exp(s.rng.NormFloat64()*0.05)
+		const devTau, devSD = 20 * 60.0, 0.05 // seconds; log-scale spread
+		a := math.Exp(-simStep.Seconds() / devTau)
+		s.devErr = a*s.devErr + devSD*math.Sqrt(1-a*a)*s.rng.NormFloat64()
+		secs := s.trueRemainingMinutes(false) * 60 * math.Exp(s.devErr)
 		probe.Prediction = &telemetry.Prediction{
 			State: "predicting", Seconds: int(secs), SetPointF: s.endF(), EstCoreF: core,
 		}
