@@ -2,10 +2,10 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
-  <img alt="The mise dashboard partway through a beef plate rib cook: pit at 252°F, meat at 191°F, fan at 13%, and 1h 31m remaining just after the stall. The chart shows the pit, meat and fan traces, plus how the mise and Combustion done-time estimates moved during the cook." src="docs/screenshot-light.png">
+  <img alt="The mise dashboard partway through a beef plate rib cook: pit at 252°F, meat at 191°F, fan at 13%, and 1h 31m remaining just after the stall. The chart shows the pit, meat and fan traces, plus how the mise and Combustion done-time estimates moved during the cook. Below, a table of four past cooks lists each one's time to target and how far off the plan, mise and Combustion were." src="docs/screenshot-light.png">
 </picture>
 
-<sub>A real plate rib cook, replayed. The Engine (set point and fan) is simulated.</sub>
+<sub>A real plate rib cook, replayed. The Engine (set point and fan) and the past cooks are simulated.</sub>
 
 A single-page barbecue dashboard for [Combustion Inc.](https://combustion.inc) thermometers. It shows live pit temperature, meat temperature and fan speed. It also estimates how long the cook has left and when it will be done, and it gets more accurate with every cook you finish.
 

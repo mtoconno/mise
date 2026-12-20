@@ -122,7 +122,7 @@ The chart's estimated-finish-time line (right clock axis) comes from the stored 
 `Manager.Predictions()`, `GET /api/predictions`, SSE `prediction`. Every series
 toggles from its legend button (`.lg[data-series]`; hidden ones are kept in
 localStorage `mise.hidden`). `docs/screenshot-*.png` (the README's picture)
-is a replay of a real cook with a simulated Engine. The fan chart takes the temperature
+is a replay of a real cook with a simulated Engine and simulated past cooks. The fan chart takes the temperature
 chart's horizontal padding so their time axes line up.
 Durations in `Params` and `Estimate` are minutes unless the field name ends in
 `S` (seconds).
