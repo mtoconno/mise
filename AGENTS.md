@@ -33,7 +33,7 @@ Add `MISE_LEARN_FROM_SIM=true` when you want simulated cooks to train the model
 | `cmd/mise/main.go` | Entry point, env config, subcommands `serve` (default), `bridge` (BLE on one machine → POST to a server elsewhere), `health` |
 | `internal/combustion/` | Pure decoders for the Combustion BLE protocol: probe adverts, MeatNet node UART framing (CA FE sync, CRC-16-CCITT), Probe Status 0x45, Engine Status 0x70, Gauge adverts and Gauge Status 0x60. No I/O. Has tests. |
 | `internal/telemetry/` | `Reading`, the device-neutral sample in °F that everything downstream uses |
-| `internal/source/` | Where readings come from. `ble.go` (tinygo bluetooth: scan adverts, connect to a node, subscribe to UART), `sim.go` (a physical simulator with PI fan control, stall, lid opens and spritzes), `source.go` (interfaces) |
+| `internal/source/` | Where readings come from. `ble.go` (tinygo bluetooth: scan adverts, connect to a node, subscribe to UART), `sim.go` (a physical simulator with PI fan control, stall, and spritzes, which are the only lid openings: 1-2 min each), `source.go` (interfaces) |
 | `internal/store/` | SQLite via `modernc.org/sqlite` (pure Go). Migrations embedded from `migrations/NNN_*.sql` and applied in order. Tables: cooks, readings, predictions, model_params, cook_events, animal_factors |
 | `internal/estimator/` | The prediction model. No I/O; deterministic (seeded Monte Carlo). See below. |
 | `internal/cook/manager.go` | Glue: owns live state and the active cook, ingests readings, runs the estimator, persists, retrains, and fans out SSE updates |
@@ -54,6 +54,26 @@ Data flow: `source` → `telemetry.Reading` → `cook.Manager.Ingest` → store 
   heating with a temperature-dependent τ (γ), a plateau stall, a two-pass ridge
   fit (`fitAndDetect`) and Monte Carlo P10/P50/P90. It blends in the probe's own
   prediction only after the stall. `Plan` is the pre-cook estimate.
+  `tauMods` divides the wrap (0.92) and the learned `PostStallFactor` out
+  inside `fitTheta`, so the fitted k is baseline (unwrapped, pre-stall)
+  heating. `disturbed()` drops fit pairs spanning a lid flag or pit dip.
+  After a detected stall end, `livePostStall` refits the post-stall factor
+  from the readings since then (30-min half-life, shrunk to the learned one).
+  `recentPit` (pit forecast without an Engine) skips `pitDips`: lid openings
+  that dropped the pit 30F+ below the last 5 minutes, until it recovers.
+  `pitdip_test.go` covers both.
+  An active stall's remainder is the truncated-lognormal `stallLeft`.
+  `settle` holds the start-of-cook plan until 30-50% of the way to done.
+  `Steady` (applied by the manager, state in `Manager.shown/shownAt`) eases
+  the shown finish time; `ModelRemainingS` stays raw. Calibration tests call
+  `Run` directly, so they score the unsteadied estimate.
+- `carryover.go`: pull temperature from `Preset.CarryoverC` (every preset has one),
+  used only when `Profile.Carryover` is set (the cook's `carryover` column,
+  toggled by `Manager.SetCarryover`). Then `Profile.TargetF` is the *final* (rested) temperature; `Plan` and `Run`
+  replace it with the pull temperature (`PullTemp`) before estimating, so
+  ETA, progress and `PhaseDone` all refer to the pull. `detectRest` finds the
+  pull from the probe ambient (`Sample.AmbientF`) dropping and staying down;
+  then `Run` returns `PhaseResting`. `Analyze` measures C from a peaked rest.
 - `spritz.go`: spritz handling. Logged spritz dips are bridged with a straight
   line (`bridgeDips`) so they don't look like a stall or a wrap. The time a
   spritz costs is deliberately left in the fit and the learned params; a
@@ -61,11 +81,19 @@ Data flow: `source` → `telemetry.Reading` → `cook.Manager.Ingest` → store 
 - `learn.go`: `Analyze` turns a finished cook into a `CookAnalysis`. `Learn`
   shrinks a cut's params toward a prior. `LearnAnimal` learns factors shared by
   every cut of an animal. `PriorFor(preset, factors)` is the starting point for
-  a cut with no cooks of its own.
+  a cut with no cooks of its own. Bump `AnalysisVersion` when `Analyze`
+  measures something new: the manager redoes older stored analyses.
+  `Analyze` fits heating only up to `TargetReachedAt` (the pull).
 - Tests build synthetic cooks with known hidden parameters (`synthCook`,
   `synthCookSpritz`) and assert that the model recovers them. When you change
   model behaviour, add or adjust a test of that kind instead of loosening
   bounds silently. If you must widen a bound, say so in your summary.
+  `conduction_test.go` scores the model on a different physics (1D slab
+  conduction with an evaporating surface), so it is not graded on its own
+  assumptions; `replay_test.go` replays a real Combustion CSV (env-gated);
+  `carryover_test.go` checks the carryover proportionality against a
+  conduction rest. `mise calibrate` (cmd/mise/calibrate.go) reports how
+  stored predictions did on real finished cooks.
 
 Units: temps are °F everywhere above `combustion/` (which decodes °C).
 
@@ -80,6 +108,10 @@ Gauges (`liveGaugesLocked`: fresh, sensor present, not overheating), then the
 mean probe ambient. Gauges are decoded in `combustion/gauge.go`. Keep the
 single-probe UI unchanged: the multi-probe parts render only when
 `current.probes` or a reading's `probes` has more than one entry.
+The chart's estimated-finish-time line (right clock axis) comes from the stored predictions (one a minute):
+`Manager.Predictions()`, `GET /api/predictions`, SSE `prediction`; toggled by
+`#btn-trend` (localStorage `mise.trend`). The fan chart takes the temperature
+chart's horizontal padding so their time axes line up.
 Durations in `Params` and `Estimate` are minutes unless the field name ends in
 `S` (seconds).
 

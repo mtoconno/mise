@@ -78,8 +78,10 @@ func main() {
 		err = bridge(ctx, log, args)
 	case "health":
 		err = health()
+	case "calibrate":
+		err = calibrate(ctx, args)
 	default:
-		err = fmt.Errorf("unknown command %q (want serve, bridge or health)", cmd)
+		err = fmt.Errorf("unknown command %q (want serve, bridge, health or calibrate)", cmd)
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Error("fatal", "err", err)

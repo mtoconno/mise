@@ -48,13 +48,18 @@ type Manager struct {
 	gauges      map[string]*liveGauge
 	lastReading time.Time
 
-	active     *store.Cook
-	spritzes   []time.Time     // active cook's spritz log
-	series     []store.Reading // active cook, or a rolling recent window
-	lastPoint  time.Time
-	lastEst    time.Time
-	lastPred   time.Time
-	estimate   *estimator.Estimate
+	active    *store.Cook
+	spritzes  []time.Time        // active cook's spritz log
+	series    []store.Reading    // active cook, or a rolling recent window
+	preds     []store.Prediction // the active cook's estimate history (one a minute)
+	lastPoint time.Time
+	lastEst   time.Time
+	lastPred  time.Time
+	estimate  *estimator.Estimate
+	// The finish time last shown, which the next estimate eases from
+	// (estimator.Steady); a zero shownAt shows the next one as it is.
+	shown      estimator.Estimate
+	shownAt    time.Time
 	params     map[string]estimator.Params
 	animals    map[string]estimator.AnimalFactors
 	lastNotify time.Time
@@ -188,12 +193,26 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 		if m.spritzes, err = m.st.Events(ctx, c.ID, store.EventSpritz); err != nil {
 			return nil, err
 		}
+		if m.preds, err = m.st.Predictions(ctx, c.ID); err != nil {
+			return nil, err
+		}
+		if n := len(m.preds); n > 0 {
+			// Carry on easing from the last finish time shown.
+			pr := m.preds[n-1]
+			m.shown = estimator.Estimate{
+				Phase: pr.Phase, RemainingS: pr.RemainingS, P10S: pr.P10S, P90S: pr.P90S,
+				ETA:      pr.T.Add(time.Duration(pr.RemainingS * float64(time.Second))),
+				ETAEarly: pr.T.Add(time.Duration(pr.P10S * float64(time.Second))),
+				ETALate:  pr.T.Add(time.Duration(pr.P90S * float64(time.Second))),
+			}
+			m.shownAt = pr.T
+		}
 		if n := len(rs); n > 0 {
 			m.lastPoint = rs[n-1].T
 		}
 		m.log.Info("resumed active cook", "id", c.ID, "meat", c.Meat, "points", len(rs))
 		if cfg.CookAware != nil {
-			info := source.CookInfo{Meat: c.Meat, WeightLb: c.WeightLb, TargetF: c.TargetF, PitF: c.PitF, ResumeAt: c.StartedAt}
+			info := source.CookInfo{Meat: c.Meat, WeightLb: c.WeightLb, TargetF: c.TargetF, PitF: c.PitF, Carryover: c.Carryover, ResumeAt: c.StartedAt}
 			if n := len(rs); n > 0 {
 				info.ResumeAt = rs[n-1].T
 				if rs[n-1].CoreF != nil {
@@ -630,10 +649,18 @@ func (m *Manager) maybeEstimateLocked(now time.Time) {
 		}
 	}
 	e := estimator.Run(in)
+	if !m.shownAt.IsZero() {
+		e = estimator.Steady(m.shown, m.shownAt, e, now)
+	}
+	m.shown, m.shownAt = e, now
 	m.estimate = &e
 
-	if e.Phase == estimator.PhaseDone && c.TargetReachedAt == nil {
+	finished := e.Phase == estimator.PhaseDone || e.Phase == estimator.PhaseResting
+	if finished && c.TargetReachedAt == nil {
 		t := now
+		if e.PulledAt != nil && e.PulledAt.Before(t) {
+			t = *e.PulledAt // taken off before it reached the pull temperature
+		}
 		updated := *c
 		updated.TargetReachedAt = &t
 		if err := m.st.UpdateCook(context.Background(), &updated); err != nil {
@@ -643,16 +670,18 @@ func (m *Manager) maybeEstimateLocked(now time.Time) {
 			m.log.Info("target reached", "cook", c.ID, "elapsed", now.Sub(c.StartedAt).Round(time.Minute))
 		}
 	}
-	if now.Sub(m.lastPred) >= m.cfg.PredictionInterval && e.Phase != estimator.PhaseDone && cur.MeatF != nil {
+	if now.Sub(m.lastPred) >= m.cfg.PredictionInterval && !finished && cur.MeatF != nil {
 		m.lastPred = now
-		err := m.st.AddPrediction(context.Background(), c.ID, store.Prediction{
+		pr := store.Prediction{
 			T: now, CoreF: *cur.MeatF, Progress: e.Progress, Phase: e.Phase,
 			RemainingS: e.RemainingS, P10S: e.P10S, P90S: e.P90S,
 			ModelRemainingS: e.ModelRemainingS, DeviceRemainingS: e.DeviceRemainingS,
-		})
-		if err != nil {
+		}
+		if err := m.st.AddPrediction(context.Background(), c.ID, pr); err != nil {
 			m.log.Error("store prediction", "err", err)
 		}
+		m.preds = append(m.preds, pr)
+		m.publish("prediction", pr)
 	}
 }
 
@@ -787,6 +816,14 @@ func (m *Manager) Series() []store.Reading {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]store.Reading{}, m.series...) // [] not null when empty
+}
+
+// Predictions returns the active cook's estimate history: one snapshot a
+// minute, as stored for calibration.
+func (m *Manager) Predictions() []store.Prediction {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]store.Prediction{}, m.preds...)
 }
 
 // Subscribe registers for server-sent events. Call the returned function to
@@ -953,12 +990,14 @@ func (m *Manager) StartCook(ctx context.Context, r StartRequest) (*store.Cook, e
 	}
 	m.series = nil
 	m.spritzes = nil
+	m.preds = nil
 	m.lastPoint, m.lastEst, m.lastPred = time.Time{}, time.Time{}, time.Time{}
+	m.shown, m.shownAt = estimator.Estimate{}, time.Time{}
 	m.estimate = &plan
 	m.mu.Unlock()
 
 	if m.cfg.CookAware != nil {
-		m.cfg.CookAware.CookStarted(source.CookInfo{Meat: c.Meat, WeightLb: c.WeightLb, TargetF: c.TargetF, PitF: c.PitF})
+		m.cfg.CookAware.CookStarted(source.CookInfo{Meat: c.Meat, WeightLb: c.WeightLb, TargetF: c.TargetF, PitF: c.PitF, Carryover: c.Carryover})
 	}
 	m.log.Info("cook started", "id", c.ID, "meat", c.Meat, "weight", c.WeightLb, "plan", time.Duration(plan.RemainingS)*time.Second)
 	m.notify(true)
@@ -987,10 +1026,43 @@ func (m *Manager) MarkWrapped(ctx context.Context) error {
 	}
 	m.active.WrappedAt = &t
 	m.lastEst = time.Time{} // re-estimate now
+	m.shownAt = time.Time{} // and show the change at once
 	m.maybeEstimateLocked(t)
 	m.mu.Unlock()
 	if m.cfg.CookAware != nil {
 		m.cfg.CookAware.Wrapped()
+	}
+	m.notify(true)
+	return nil
+}
+
+// SetCarryover switches carryover on or off for the active cook: on, the
+// cook ends at the pull temperature and the core coasts to the target while
+// resting; off, it ends at the target.
+func (m *Manager) SetCarryover(ctx context.Context, on bool) error {
+	m.mu.Lock()
+	if m.active == nil {
+		m.mu.Unlock()
+		return conflict("no cook in progress")
+	}
+	if m.active.Carryover == on {
+		m.mu.Unlock()
+		return nil
+	}
+	updated := *m.active
+	updated.Carryover = on
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistTimeout)
+	defer cancel()
+	if err := m.st.UpdateCook(pctx, &updated); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	m.active.Carryover = on
+	m.lastEst, m.shownAt = time.Time{}, time.Time{} // re-estimate and show it at once
+	m.maybeEstimateLocked(m.now())
+	m.mu.Unlock()
+	if ca, ok := m.cfg.CookAware.(source.CarryoverAware); ok {
+		ca.CarryoverSet(on)
 	}
 	m.notify(true)
 	return nil
@@ -1087,7 +1159,7 @@ func (m *Manager) FinishCook(ctx context.Context, discard bool) (*store.Cook, er
 		return nil, err
 	}
 	m.active, m.estimate, m.spritzes = nil, nil, nil
-	m.series = nil
+	m.series, m.preds = nil, nil
 	m.mu.Unlock()
 
 	if m.cfg.CookAware != nil {
@@ -1115,7 +1187,7 @@ func (m *Manager) learnInputs(ctx context.Context, cooks []store.Cook) ([]estima
 	var inputs []estimator.LearnInput
 	for i := range cooks {
 		c := &cooks[i]
-		if c.Analysis == nil {
+		if c.Analysis == nil || c.Analysis.Version < estimator.AnalysisVersion {
 			rs, err := m.st.Readings(ctx, c.ID)
 			if err != nil {
 				return nil, err

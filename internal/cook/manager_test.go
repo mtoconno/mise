@@ -406,3 +406,77 @@ func TestProbeDetailsAndLateProbe(t *testing.T) {
 		t.Errorf("late probe should now count: %+v", cur)
 	}
 }
+
+// The estimate is redone as readings arrive, and its history (for the
+// chart's time-left line) builds up a snapshot a minute, survives a restart
+// and is cleared when the cook ends.
+func TestEstimateHistoryForTheChart(t *testing.T) {
+	clk := &fakeClock{now: time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)}
+	dbPath := filepath.Join(t.TempDir(), "mise.db")
+	open := func() (*Manager, *store.Store) {
+		st, err := store.Open(context.Background(), dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := New(context.Background(), Config{Store: st, SourceName: "ble", Clock: clk})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m, st
+	}
+	m, st := open()
+	core := 40.0
+	feed := func(m *Manager, minutes int) {
+		for i := 0; i < minutes*4; i++ {
+			clk.Advance(15 * time.Second)
+			core += (250 - core) / 150 * 0.25
+			r := probe("AAAA0001", 1, core, 250)
+			r.Time = clk.Now()
+			m.Ingest(r)
+		}
+	}
+	feed(m, 1)
+	if _, err := m.StartCook(context.Background(), StartRequest{Meat: "prime_rib", WeightLb: 8}); err != nil {
+		t.Fatal(err)
+	}
+	feed(m, 20)
+	ps := m.Predictions()
+	if len(ps) < 15 {
+		t.Fatalf("%d snapshots after 20 minutes", len(ps))
+	}
+	if ps[len(ps)-1].RemainingS == ps[len(ps)/2].RemainingS {
+		t.Error("the estimate isn't being updated")
+	}
+	// Carryover is off until switched on, then the cook ends at the pull.
+	if e := m.State().Estimate; e == nil || e.PullF != 0 {
+		t.Errorf("carryover should start off: %+v", e)
+	}
+	if err := m.SetCarryover(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if e := m.State().Estimate; e == nil || e.PullF == 0 || e.PullF >= e.FinalF {
+		t.Errorf("prime rib should carry a pull temperature: %+v", e)
+	}
+	_ = st.Close()
+
+	m, st = open()
+	defer st.Close()
+	if got := len(m.Predictions()); got < len(ps) {
+		t.Errorf("after a restart: %d snapshots, want at least %d", got, len(ps))
+	}
+	if c := m.State().Cook; c == nil || !c.Carryover {
+		t.Error("carryover should still be on after a restart")
+	}
+	if err := m.SetCarryover(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if e := m.State().Estimate; e == nil || e.PullF != 0 {
+		t.Errorf("carryover off: still a pull temperature: %+v", e)
+	}
+	if _, err := m.FinishCook(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(m.Predictions()); got != 0 {
+		t.Errorf("%d snapshots left after the cook ended", got)
+	}
+}

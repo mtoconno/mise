@@ -80,8 +80,14 @@
           <span><i class="lk lk-pit"></i>Pit</span>
           <span><i class="lk lk-set"></i>Set point</span>
           <span><i class="lk lk-target"></i>Target</span>
+          <span id="lk-pull-item" hidden><i class="lk lk-pull"></i>Pull</span>
+          <span id="lk-trend-item" hidden><i class="lk lk-trend"></i>Est. done</span>
           <span><i class="lk-spritz"></i>Spritz</span>
         </div>
+        <button id="btn-trend" class="btn btn-small btn-toggle" type="button" aria-pressed="true" title="Show how the estimated finish time has moved over the cook">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3 L7 8 L10 6.5 L14 13"/></svg>
+          <span>Est. done</span>
+        </button>
         <button id="btn-expand" class="btn btn-small" type="button" aria-pressed="false">
           <svg class="ico ico-expand" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg>
           <svg class="ico ico-collapse" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2v4H2M14 6h-4V2M10 14v-4h4M2 10h4v4"/></svg>
@@ -110,7 +116,7 @@
             <label>Weight (lb)
               <input id="f-weight" name="weight_lb" type="number" step="0.1" min="0.5" max="60" required>
             </label>
-            <label><span>Target (<span class="u-deg">°F</span>)</span>
+            <label title="Where the meat should end up. For steaks, poultry and roasts that's after resting: mise tells you when to pull it."><span>Target (<span class="u-deg">°F</span>)</span>
               <input id="f-target" name="target_f" type="number" step="1" required>
             </label>
             <label><span>Pit (<span class="u-deg">°F</span>)</span>
@@ -139,6 +145,20 @@
           <button id="btn-discard" class="btn btn-ghost" type="button">Discard</button>
         </div>
         <p class="hint" id="finish-hint"></p>
+      </section>
+
+      <section class="card" id="carry-card" hidden aria-labelledby="carry-title">
+        <div class="switch-row">
+          <h2 id="carry-title">Carryover</h2>
+          <button type="button" class="switch" id="sw-carry" role="switch" aria-checked="false"
+            aria-labelledby="carry-title" aria-controls="carry-body"><span class="knob"></span></button>
+        </div>
+        <div class="collapse" id="carry-body" data-open="false" inert>
+          <div class="collapse-inner">
+            <dl class="facts" id="carry-facts"></dl>
+            <p class="hint" id="carry-hint"></p>
+          </div>
+        </div>
       </section>
 
       <section class="card" id="model-card" hidden aria-labelledby="model-title">
