@@ -25,7 +25,7 @@ make run     # the real thing: reads your Combustion devices over Bluetooth
 
 Open <http://localhost:8080>, pick the meat, weight and pit temperature, and press **Start cook**. For steaks, ribeyes (boneless and bone-in are separate cuts) and salmon you can also enter the thickness, 0.5 to 2.5 in, measured at the thickest part without the bone. It is optional, and you can add it during the cook. When the meat hits its target, press **Finish cook** to save it and retrain the model.
 
-On macOS the first `make run` asks for Bluetooth permission for your terminal app (System Settings → Privacy & Security → Bluetooth). If you see "enable bluetooth adapter" errors, grant it and restart.
+On macOS the first `make run` asks for Bluetooth permission for your terminal app (System Settings → Privacy & Security → Bluetooth). If you see a "can't use Bluetooth yet" error, turn Bluetooth on or grant the permission. mise keeps trying, though macOS may ask you to reopen the terminal app after you grant it. If Bluetooth drops out during a cook, mise picks it up again within about a minute of it coming back.
 
 ## Where the data lives
 
@@ -138,7 +138,7 @@ Discarded cooks and cooks that never reached their target stay in history but do
 | `POST /api/cook/finish` | `{discard: bool}`; finish the current cook and retrain |
 | `GET /api/cooks`, `GET/PATCH/DELETE /api/cooks/{id}` | History |
 | `GET /api/cooks/{id}/export.csv` | Download a cook as CSV (the **Export** button in Past cooks and on a past cook's banner): a block describing the cook, then one row per reading with mise's and the Combustion probe's predictions. Probe serial numbers are left out |
-| `GET /api/meats` | Presets and learned parameters |
+| `GET /api/meats` | The cuts and their defaults |
 | `POST /api/ingest` | Bridge readings (bearer token) |
 
 ## Development

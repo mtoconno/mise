@@ -178,6 +178,14 @@ Durations in `Params` and `Estimate` are minutes unless the field name ends in
   `cook.ErrConflict` with `errors.Is`); a missing cook is `store.ErrNotFound`.
   `web.fail` maps these to 400 / 409 / 404, anything else to 500. JSON lists
   are `[]`, never `null`.
+- **Bluetooth**: `BLE.Run` never gives up. `enable` retries, and `watchScan`
+  restarts a scan that has heard nothing for a minute (macOS scans die silently
+  when Bluetooth goes off and on). Stop or start the scan only while holding
+  `scanMu`. `ble_test.go` drives it with a fake adapter.
+- **Event stream**: a client too slow for a `point` or `prediction` is cut off,
+  and the browser reconnects and reloads. The page redraws its charts on new
+  data or when `chartKey` changes, not on every `state`: add anything new the
+  charts take from the state to `chartKey`.
 - **Shutdown**: `serve` cancels its workers and waits for them before the
   database closes; `web.Server.Close` ends `/api/events` streams. Keep new
   goroutines on that `WaitGroup`.

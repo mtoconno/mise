@@ -668,3 +668,35 @@ func TestThicknessAndCorrection(t *testing.T) {
 		t.Errorf("k %.0f, then %.0f after correcting the thickness", done.Analysis.KMinutes, fixed.Analysis.KMinutes)
 	}
 }
+
+func TestSlowClientIsCutOffRatherThanMissingPoints(t *testing.T) {
+	m, _ := newTestManager(t, nil)
+	slow, cancel := m.Subscribe()
+	defer cancel()
+	for range 100 {
+		m.publish("state", 1) // only the latest state matters: these may be dropped
+	}
+	n := len(slow)
+	for range n {
+		if _, ok := <-slow; !ok {
+			t.Fatal("cut off for missing a state")
+		}
+	}
+	for range 100 {
+		m.publish("point", 1)
+	}
+	got := 0
+	for range slow { // ends only because the channel was closed
+		got++
+	}
+	if got == 0 || got >= 100 {
+		t.Errorf("read %d points before being cut off", got)
+	}
+	m.publish("point", 1) // and it is gone, so this doesn't panic
+	fresh, cancel2 := m.Subscribe()
+	defer cancel2()
+	m.publish("point", 1)
+	if len(fresh) != 1 {
+		t.Error("a new subscriber heard nothing")
+	}
+}

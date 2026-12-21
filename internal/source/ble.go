@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -38,12 +39,43 @@ type BLE struct {
 	Connect bool
 	Log     *slog.Logger
 
-	adapter *bluetooth.Adapter
-	mu      sync.Mutex
+	radio  radio
+	timing bleTiming
+
+	// scanMu is held while the scan is stopped, for a connection attempt or
+	// a restart. scanDone closes when the current scan has ended; nil when
+	// none was started.
+	scanMu   sync.Mutex
+	scanDone chan struct{}
+
+	mu sync.Mutex
 	// candidates are nodes seen advertising, by product type preference.
 	candidates map[string]nodeCandidate
-	connected  bool
-	lastStatus time.Time
+	lastStatus time.Time // the connected node's last notification
+	lastHeard  time.Time // anything at all over Bluetooth
+	scanStart  time.Time // when the current scan began
+}
+
+// radio is the part of bluetooth.Adapter that BLE uses.
+type radio interface {
+	Enable() error
+	Scan(func(*bluetooth.Adapter, bluetooth.ScanResult)) error
+	StopScan() error
+	Connect(bluetooth.Address, bluetooth.ConnectionParams) (bluetooth.Device, error)
+}
+
+type bleTiming struct {
+	enableRetry time.Duration // between attempts to turn the adapter on
+	silence     time.Duration // nothing heard for this long: restart the scan
+	connectWait time.Duration // before the first connection attempt, and after a lost one
+	connectMax  time.Duration // give up on a connection attempt
+}
+
+var defaultTiming = bleTiming{
+	enableRetry: 10 * time.Second,
+	silence:     time.Minute,
+	connectWait: 5 * time.Second,
+	connectMax:  30 * time.Second,
 }
 
 type nodeCandidate struct {
@@ -55,14 +87,20 @@ type nodeCandidate struct {
 // Name implements Source.
 func (b *BLE) Name() string { return "ble" }
 
-// Run implements Source.
+// Run implements Source. Bluetooth may be off at the start, or go away and
+// come back during a cook: Run keeps trying until ctx is done.
 func (b *BLE) Run(ctx context.Context, out chan<- telemetry.Reading) error {
 	if b.Log == nil {
 		b.Log = slog.Default()
 	}
-	b.adapter = bluetooth.DefaultAdapter
-	if err := b.adapter.Enable(); err != nil {
-		return fmt.Errorf("enable bluetooth adapter: %w (on macOS, grant Bluetooth permission to your terminal app)", err)
+	if b.radio == nil {
+		b.radio = bluetooth.DefaultAdapter
+	}
+	if b.timing == (bleTiming{}) {
+		b.timing = defaultTiming
+	}
+	if !b.enable(ctx) {
+		return nil
 	}
 	b.candidates = map[string]nodeCandidate{}
 
@@ -73,27 +111,124 @@ func (b *BLE) Run(ctx context.Context, out chan<- telemetry.Reading) error {
 		}
 	}
 
-	// Scan blocks until StopScan; the connect loop stops and restarts it.
-	startScan := func() {
-		go func() {
-			b.Log.Info("ble: scanning for Combustion devices")
-			err := b.adapter.Scan(func(_ *bluetooth.Adapter, res bluetooth.ScanResult) {
-				b.handleAdvert(res, emit)
-			})
-			if err != nil && ctx.Err() == nil {
-				b.Log.Error("ble: scan failed", "err", err)
-			}
-		}()
-	}
-	startScan()
-
+	b.Log.Info("ble: scanning for Combustion devices")
+	b.scanMu.Lock()
+	b.startScan(ctx, emit)
+	b.scanMu.Unlock()
 	if b.Connect {
-		go b.connectLoop(ctx, emit, startScan)
+		go b.connectLoop(ctx, emit)
 	}
-
-	<-ctx.Done()
-	_ = b.adapter.StopScan()
+	b.watchScan(ctx, emit)
+	// Locked: a connection attempt has stopped the scan, and won't resume it
+	// now that ctx is done.
+	if b.scanMu.TryLock() {
+		b.stopScan()
+		b.scanMu.Unlock()
+	}
 	return nil
+}
+
+// enable turns the adapter on, trying again until it works. It is false if
+// ctx ended first.
+func (b *BLE) enable(ctx context.Context) bool {
+	for tries := 0; ; tries++ {
+		err := b.radio.Enable()
+		if err == nil {
+			if tries > 0 {
+				b.Log.Info("ble: Bluetooth is on")
+			}
+			return ctx.Err() == nil
+		}
+		if tries == 0 {
+			b.Log.Error("ble: can't use Bluetooth yet; will keep trying (is it on? on macOS, your terminal app also needs Bluetooth permission)", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(b.timing.enableRetry):
+		}
+	}
+}
+
+// startScan starts scanning in the background. The caller holds scanMu.
+func (b *BLE) startScan(ctx context.Context, emit func(telemetry.Reading)) {
+	b.mu.Lock()
+	b.scanStart = time.Now()
+	b.mu.Unlock()
+	done := make(chan struct{})
+	b.scanDone = done
+	go func() {
+		defer close(done)
+		err := b.radio.Scan(func(_ *bluetooth.Adapter, res bluetooth.ScanResult) {
+			b.heard(time.Now())
+			b.handleAdvert(res, emit)
+		})
+		if err != nil && ctx.Err() == nil {
+			b.Log.Warn("ble: scan failed; will try again", "err", err) // see watchScan
+		}
+	}()
+}
+
+// stopScan stops the scan and waits for it to end. The caller holds scanMu.
+func (b *BLE) stopScan() {
+	if b.scanDone == nil {
+		return
+	}
+	defer func() { b.scanDone = nil }()
+	// StopScan fails if Scan has not got going yet, so ask until it ends.
+	for range 100 {
+		_ = b.radio.StopScan()
+		select {
+		case <-b.scanDone:
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	b.Log.Warn("ble: the scan did not stop")
+}
+
+// watchScan restarts the scan whenever nothing has been heard for a while.
+// When Bluetooth is switched off and on (or the computer sleeps) a scan goes
+// quiet without an error, and never picks up again by itself.
+func (b *BLE) watchScan(ctx context.Context, emit func(telemetry.Reading)) {
+	tick := time.NewTicker(b.timing.silence / 4)
+	defer tick.Stop()
+	quiet := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		b.mu.Lock()
+		alive := b.lastHeard.After(b.scanStart)
+		silent := time.Since(b.lastHeard) >= b.timing.silence && time.Since(b.scanStart) >= b.timing.silence
+		b.mu.Unlock()
+		if quiet && alive {
+			quiet = false
+			b.Log.Info("ble: hearing devices again")
+		}
+		if !silent {
+			continue
+		}
+		if !b.scanMu.TryLock() {
+			continue // connecting, which restarts the scan itself
+		}
+		if !quiet {
+			b.Log.Warn("ble: nothing heard over Bluetooth; restarting the scan until something is")
+		}
+		quiet = true
+		b.stopScan()
+		b.startScan(ctx, emit)
+		b.scanMu.Unlock()
+	}
+}
+
+// heard notes that Bluetooth is alive.
+func (b *BLE) heard(now time.Time) {
+	b.mu.Lock()
+	b.lastHeard = now
+	b.mu.Unlock()
 }
 
 func (b *BLE) handleAdvert(res bluetooth.ScanResult, emit func(telemetry.Reading)) {
@@ -165,8 +300,8 @@ func (b *BLE) bestCandidate() (nodeCandidate, bool) {
 	return best, found
 }
 
-func (b *BLE) connectLoop(ctx context.Context, emit func(telemetry.Reading), restartScan func()) {
-	backoff := 5 * time.Second
+func (b *BLE) connectLoop(ctx context.Context, emit func(telemetry.Reading)) {
+	backoff := b.timing.connectWait
 	for {
 		select {
 		case <-ctx.Done():
@@ -179,15 +314,18 @@ func (b *BLE) connectLoop(ctx context.Context, emit func(telemetry.Reading), res
 		}
 		b.Log.Info("ble: connecting to node", "type", c.typ.String(), "addr", c.addr.String())
 		// Some stacks (BlueZ) cannot connect while scanning.
-		_ = b.adapter.StopScan()
-		dev, err := b.adapter.Connect(c.addr, bluetooth.ConnectionParams{})
+		b.scanMu.Lock()
+		b.stopScan()
+		dev, err := b.connect(ctx, c.addr)
 		if ctx.Err() != nil { // shut down while connecting: don't resume scanning
+			b.scanMu.Unlock()
 			if err == nil {
 				_ = dev.Disconnect()
 			}
 			return
 		}
-		restartScan()
+		b.startScan(ctx, emit)
+		b.scanMu.Unlock()
 		if err != nil {
 			b.Log.Warn("ble: connect failed", "err", err)
 			backoff = min(backoff*2, time.Minute)
@@ -199,10 +337,8 @@ func (b *BLE) connectLoop(ctx context.Context, emit func(telemetry.Reading), res
 			backoff = min(backoff*2, time.Minute)
 			continue
 		}
-		backoff = 5 * time.Second
-		b.mu.Lock()
-		b.connected, b.lastStatus = true, time.Now()
-		b.mu.Unlock()
+		backoff = b.timing.connectWait
+		b.touch(time.Now())
 		b.Log.Info("ble: subscribed to node UART", "type", c.typ.String())
 
 		// Watchdog: drop and reconnect if notifications stop.
@@ -213,14 +349,39 @@ func (b *BLE) connectLoop(ctx context.Context, emit func(telemetry.Reading), res
 			}
 		}
 		_ = dev.Disconnect()
-		b.mu.Lock()
-		b.connected = false
-		b.mu.Unlock()
 		if ctx.Err() != nil {
 			return
 		}
 		b.Log.Warn("ble: node connection lost; reconnecting")
 	}
+}
+
+// connect is radio.Connect with a time limit: if Bluetooth goes off during
+// the attempt, some stacks never answer.
+func (b *BLE) connect(ctx context.Context, addr bluetooth.Address) (bluetooth.Device, error) {
+	type result struct {
+		dev bluetooth.Device
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		dev, err := b.radio.Connect(addr, bluetooth.ConnectionParams{})
+		ch <- result{dev, err}
+	}()
+	err := errors.New("no answer")
+	select {
+	case r := <-ch:
+		return r.dev, r.err
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-time.After(b.timing.connectMax):
+	}
+	go func() { // it may still connect later: let go of it
+		if r := <-ch; r.err == nil {
+			_ = r.dev.Disconnect()
+		}
+	}()
+	return bluetooth.Device{}, err
 }
 
 func (b *BLE) isAlive(ctx context.Context) bool {
@@ -234,8 +395,11 @@ func (b *BLE) isAlive(ctx context.Context) bool {
 
 func (b *BLE) subscribe(dev bluetooth.Device, emit func(telemetry.Reading)) error {
 	svcs, err := dev.DiscoverServices([]bluetooth.UUID{uartService})
-	if err != nil || len(svcs) == 0 {
-		return fmt.Errorf("discover UART service: %v", err)
+	if err != nil {
+		return fmt.Errorf("discover UART service: %w", err)
+	}
+	if len(svcs) == 0 {
+		return errors.New("the node has no UART service")
 	}
 	chars, err := svcs[0].DiscoverCharacteristics([]bluetooth.UUID{uartRX, uartTX})
 	if err != nil {
@@ -286,6 +450,6 @@ func (b *BLE) subscribe(dev bluetooth.Device, emit func(telemetry.Reading)) erro
 
 func (b *BLE) touch(t time.Time) {
 	b.mu.Lock()
-	b.lastStatus = t
+	b.lastStatus, b.lastHeard = t, t
 	b.mu.Unlock()
 }

@@ -761,7 +761,6 @@ type ProbeView struct {
 	SeenAgoS float64 `json:"seen_ago_s"`
 }
 
-// EngineView is the Engine as shown on the dashboard.
 // ProbeDetail is everything a probe reports, for the expanded Meat tile:
 // all eight sensors with their low, high and average since Since.
 type ProbeDetail struct {
@@ -787,6 +786,7 @@ type GaugeView struct {
 	Fresh bool `json:"fresh"`
 }
 
+// EngineView is the Engine as shown on the dashboard.
 type EngineView struct {
 	telemetry.Engine
 	SeenAgoS    float64  `json:"seen_ago_s"`
@@ -810,17 +810,14 @@ type State struct {
 	Estimate    *estimator.Estimate `json:"estimate,omitempty"`
 	Device      *DeviceView         `json:"combustion,omitempty"` // the probe's own prediction
 	Spritzes    []time.Time         `json:"spritzes"`
-	Params      *estimator.Params   `json:"params,omitempty"`
 	Correction  *CorrectionView     `json:"correction,omitempty"`
 }
 
 // CorrectionView is how the correction model is doing.
 type CorrectionView struct {
-	On        bool    `json:"on"`
-	NCooks    int     `json:"n_cooks"`
-	Need      int     `json:"need"`
-	ErrBefore float64 `json:"err_before,omitempty"`
-	ErrAfter  float64 `json:"err_after,omitempty"`
+	On     bool `json:"on"`
+	NCooks int  `json:"n_cooks"`
+	Need   int  `json:"need"`
 }
 
 // State returns the current snapshot.
@@ -830,7 +827,7 @@ func (m *Manager) State() State {
 	now := m.now()
 	s := State{Now: now, Source: m.cfg.SourceName, Current: m.currentLocked(now), Probes: []ProbeOption{}, Spritzes: append([]time.Time{}, m.spritzes...)}
 	if c := m.correction; c != nil {
-		s.Correction = &CorrectionView{On: c.On, NCooks: c.NCooks, Need: c.Need, ErrBefore: c.ErrBefore, ErrAfter: c.ErrAfter}
+		s.Correction = &CorrectionView{On: c.On, NCooks: c.NCooks, Need: c.Need}
 	}
 	if !m.lastReading.IsZero() {
 		t := m.lastReading
@@ -878,8 +875,6 @@ func (m *Manager) State() State {
 			s.Estimate = &e
 		}
 		s.Device = m.deviceLocked(now)
-		p := m.paramsFor(c.Meat)
-		s.Params = &p
 	}
 	return s
 }
@@ -900,7 +895,8 @@ func (m *Manager) Predictions() []store.Prediction {
 }
 
 // Subscribe registers for server-sent events. Call the returned function to
-// unsubscribe.
+// unsubscribe. The channel is closed if the client falls too far behind (see
+// publish): it should subscribe again and reload.
 func (m *Manager) Subscribe() (<-chan []byte, func()) {
 	ch := make(chan []byte, 32)
 	m.subMu.Lock()
@@ -924,7 +920,14 @@ func (m *Manager) publish(event string, v any) {
 	for ch := range m.subs {
 		select {
 		case ch <- msg:
-		default: // slow client; it will catch up on the next state
+		default: // a client that isn't keeping up (a sleeping phone)
+			// The next state replaces a missed one, but a missed point or
+			// prediction would leave a hole in the chart: cut the client
+			// off, so that it reconnects and loads the whole series.
+			if event != "state" {
+				delete(m.subs, ch)
+				close(ch)
+			}
 		}
 	}
 }
@@ -1535,24 +1538,4 @@ func (m *Manager) editCook(ctx context.Context, id int64, ed CookEdit) (_ *store
 		}
 	}
 	return &updated, resized && !isActive && updated.TargetReachedAt != nil, nil
-}
-
-// MeatInfo describes a meat type with its current model.
-type MeatInfo struct {
-	estimator.Preset
-	Params  estimator.Params `json:"params"`
-	Learned bool             `json:"learned"`      // from this cut's own cooks
-	Shared  int              `json:"shared_cooks"` // cooks of this meat type informing it
-}
-
-// Meats lists the presets with their current (possibly learned) params.
-func (m *Manager) Meats() []MeatInfo {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var out []MeatInfo
-	for _, p := range estimator.Presets() {
-		lp, ok := m.params[p.ID]
-		out = append(out, MeatInfo{Preset: p, Params: m.paramsFor(p.ID), Learned: ok && lp.NCooks > 0, Shared: m.animals[p.Animal].NCooks})
-	}
-	return out
 }

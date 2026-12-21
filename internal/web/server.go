@@ -61,7 +61,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/series", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.M.Series()) })
 	mux.HandleFunc("GET /api/predictions", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.M.Predictions()) })
 	mux.HandleFunc("GET /api/events", s.events)
-	mux.HandleFunc("GET /api/meats", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.M.Meats()) })
+	mux.HandleFunc("GET /api/meats", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, estimator.Presets()) })
 	mux.HandleFunc("POST /api/plan", s.plan)
 
 	mux.HandleFunc("POST /api/cooks", s.startCook)
@@ -158,7 +158,10 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-s.closing:
 			return
-		case msg := <-ch:
+		case msg, ok := <-ch:
+			if !ok {
+				return // too far behind: the browser reconnects and reloads
+			}
 			if _, err := w.Write(msg); err != nil {
 				return
 			}
