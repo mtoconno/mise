@@ -35,6 +35,15 @@ func TestRoundTripAndReopen(t *testing.T) {
 	reached := start.Add(2 * time.Hour)
 	c.TargetReachedAt, c.EndedAt, c.Status = &reached, &reached, StatusCompleted
 	c.Analysis = &estimator.CookAnalysis{KMinutes: 80, ActualMinutes: 120}
+	c.ThicknessIn = 1.5
+	if corr, err := s.Correction(ctx); err != nil || corr != nil {
+		t.Fatalf("correction before any was saved: %+v, %v", corr, err)
+	}
+	for _, n := range []int{3, 14} { // the second replaces the first
+		if err := s.SaveCorrection(ctx, estimator.Correction{Version: 1, On: n > 12, NCooks: n, Coef: []float64{0.1}}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := s.UpdateCook(ctx, c); err != nil {
 		t.Fatal(err)
 	}
@@ -53,8 +62,11 @@ func TestRoundTripAndReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Status != StatusCompleted || !got.StartedAt.Equal(start) || got.Analysis == nil || got.Analysis.KMinutes != 80 || *got.InitialEstimateS != est {
+	if got.Status != StatusCompleted || !got.StartedAt.Equal(start) || got.Analysis == nil || got.Analysis.KMinutes != 80 || *got.InitialEstimateS != est || got.ThicknessIn != 1.5 {
 		t.Fatalf("cook did not round-trip: %+v", got)
+	}
+	if corr, err := s.Correction(ctx); err != nil || corr == nil || !corr.On || corr.NCooks != 14 || len(corr.Coef) != 1 {
+		t.Fatalf("correction did not round-trip: %+v, %v", corr, err)
 	}
 	rs, _ := s.Readings(ctx, c.ID)
 	if len(rs) != 3 || *rs[2].CoreF != core {

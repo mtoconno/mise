@@ -309,15 +309,12 @@ func (s *Server) patchCook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	var req struct {
-		Name  *string `json:"name"`
-		Notes *string `json:"notes"`
-	}
+	var req cook.CookEdit
 	if err := decode(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	c, err := s.M.UpdateCookInfo(r.Context(), id, req.Name, req.Notes)
+	c, err := s.M.UpdateCookInfo(r.Context(), id, req)
 	if err != nil {
 		fail(w, err)
 		return

@@ -151,6 +151,7 @@ type Cook struct {
 	Name             string     `json:"name"`
 	Meat             string     `json:"meat"`
 	WeightLb         float64    `json:"weight_lb"`
+	ThicknessIn      float64    `json:"thickness_in,omitempty"` // 0: not measured
 	TargetF          float64    `json:"target_f"`
 	PitF             float64    `json:"pit_f"`
 	ProbeSerial      string     `json:"probe_serial"`
@@ -172,13 +173,13 @@ type Cook struct {
 // Profile returns the estimator profile for this cook.
 func (c *Cook) Profile() estimator.Profile {
 	return estimator.Profile{
-		Meat: c.Meat, WeightLb: c.WeightLb, TargetF: c.TargetF, PitF: c.PitF,
+		Meat: c.Meat, WeightLb: c.WeightLb, ThicknessIn: c.ThicknessIn, TargetF: c.TargetF, PitF: c.PitF,
 		StartedAt: c.StartedAt, WrappedAt: c.WrappedAt, Carryover: c.Carryover,
 	}
 }
 
 const cookCols = `id, name, meat, weight_lb, target_f, pit_f, probe_serial, source, status, notes,
-	started_at, wrapped_at, target_reached_at, ended_at, initial_estimate_s, analysis_json, carryover, skip_learning`
+	started_at, wrapped_at, target_reached_at, ended_at, initial_estimate_s, analysis_json, carryover, skip_learning, thickness_in`
 
 func scanCook(row interface{ Scan(...any) error }) (*Cook, error) {
 	var c Cook
@@ -187,7 +188,7 @@ func scanCook(row interface{ Scan(...any) error }) (*Cook, error) {
 	var initial sql.NullFloat64
 	var analysis sql.NullString
 	err := row.Scan(&c.ID, &c.Name, &c.Meat, &c.WeightLb, &c.TargetF, &c.PitF, &c.ProbeSerial,
-		&c.Source, &c.Status, &c.Notes, &started, &wrapped, &reached, &ended, &initial, &analysis, &c.Carryover, &c.SkipLearning)
+		&c.Source, &c.Status, &c.Notes, &started, &wrapped, &reached, &ended, &initial, &analysis, &c.Carryover, &c.SkipLearning, &c.ThicknessIn)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -209,9 +210,9 @@ func scanCook(row interface{ Scan(...any) error }) (*Cook, error) {
 // CreateCook inserts a new active cook. Only one cook may be active.
 func (s *Store) CreateCook(ctx context.Context, c *Cook) error {
 	res, err := s.db.ExecContext(ctx, `INSERT INTO cooks
-		(name, meat, weight_lb, target_f, pit_f, probe_serial, source, status, notes, started_at, initial_estimate_s, carryover)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
-		c.Name, c.Meat, c.WeightLb, c.TargetF, c.PitF, c.ProbeSerial, c.Source, c.Notes, ms(c.StartedAt), c.InitialEstimateS, c.Carryover)
+		(name, meat, weight_lb, target_f, pit_f, probe_serial, source, status, notes, started_at, initial_estimate_s, carryover, thickness_in)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
+		c.Name, c.Meat, c.WeightLb, c.TargetF, c.PitF, c.ProbeSerial, c.Source, c.Notes, ms(c.StartedAt), c.InitialEstimateS, c.Carryover, c.ThicknessIn)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return errors.New("a cook is already active")
@@ -259,9 +260,9 @@ func (s *Store) UpdateCook(ctx context.Context, c *Cook) error {
 		analysis = string(b)
 	}
 	_, err := s.db.ExecContext(ctx, `UPDATE cooks SET name = ?, notes = ?, probe_serial = ?, status = ?,
-		wrapped_at = ?, target_reached_at = ?, ended_at = ?, analysis_json = ?, carryover = ? WHERE id = ?`,
+		wrapped_at = ?, target_reached_at = ?, ended_at = ?, analysis_json = ?, carryover = ?, thickness_in = ? WHERE id = ?`,
 		c.Name, c.Notes, c.ProbeSerial, c.Status, msPtr(c.WrappedAt), msPtr(c.TargetReachedAt),
-		msPtr(c.EndedAt), analysis, c.Carryover, c.ID)
+		msPtr(c.EndedAt), analysis, c.Carryover, c.ThicknessIn, c.ID)
 	return err
 }
 
@@ -289,10 +290,10 @@ func (s *Store) ImportCook(ctx context.Context, ic *ImportedCook) error {
 	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx, `INSERT INTO cooks
 		(name, meat, weight_lb, target_f, pit_f, probe_serial, source, status, notes, started_at,
-		 wrapped_at, target_reached_at, ended_at, initial_estimate_s, carryover, skip_learning)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 wrapped_at, target_reached_at, ended_at, initial_estimate_s, carryover, skip_learning, thickness_in)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.Name, c.Meat, c.WeightLb, c.TargetF, c.PitF, c.ProbeSerial, c.Source, c.Status, c.Notes, ms(c.StartedAt),
-		msPtr(c.WrappedAt), msPtr(c.TargetReachedAt), msPtr(c.EndedAt), c.InitialEstimateS, c.Carryover, c.SkipLearning)
+		msPtr(c.WrappedAt), msPtr(c.TargetReachedAt), msPtr(c.EndedAt), c.InitialEstimateS, c.Carryover, c.SkipLearning, c.ThicknessIn)
 	if err != nil {
 		return err
 	}
@@ -651,6 +652,35 @@ func (s *Store) SaveModel(ctx context.Context, animal string, af estimator.Anima
 		}
 	}
 	return tx.Commit()
+}
+
+// Correction returns the saved correction model, nil if there is none.
+func (s *Store) Correction(ctx context.Context) (*estimator.Correction, error) {
+	var js string
+	err := s.db.QueryRowContext(ctx, `SELECT model_json FROM correction_model WHERE id = 1`).Scan(&js)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var c estimator.Correction
+	if json.Unmarshal([]byte(js), &c) != nil {
+		return nil, nil // unreadable: retraining replaces it
+	}
+	return &c, nil
+}
+
+// SaveCorrection stores the correction model.
+func (s *Store) SaveCorrection(ctx context.Context, c estimator.Correction) error {
+	b, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO correction_model (id, model_json, updated_at) VALUES (1, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET model_json = excluded.model_json, updated_at = excluded.updated_at`,
+		string(b), time.Now().UnixMilli())
+	return err
 }
 
 // LearnableCooksIn returns learnable cooks for any of the given meat types,

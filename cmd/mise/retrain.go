@@ -47,11 +47,15 @@ func retrain(ctx context.Context, args []string, out io.Writer, log *slog.Logger
 	if err != nil {
 		return err
 	}
-	writeRetrainSummary(out, params)
+	corr, err := st.Correction(ctx)
+	if err != nil {
+		return err
+	}
+	writeRetrainSummary(out, params, corr)
 	return nil
 }
 
-func writeRetrainSummary(out io.Writer, params map[string]estimator.Params) {
+func writeRetrainSummary(out io.Writer, params map[string]estimator.Params, corr *estimator.Correction) {
 	if len(params) == 0 {
 		fmt.Fprintln(out, "No finished cooks to learn from yet: every cut uses its defaults.")
 		return
@@ -79,6 +83,15 @@ func writeRetrainSummary(out io.Writer, params map[string]estimator.Params) {
 			line += ", self-correction " + strings.Join(corr, " ")
 		}
 		fmt.Fprintln(out, line)
+	}
+	switch c := corr; {
+	case c == nil:
+	case c.NCooks < c.Need:
+		fmt.Fprintf(out, "Correction model: off until it has %d cooks to learn from (%d so far).\n", c.Need, c.NCooks)
+	case c.On:
+		fmt.Fprintf(out, "Correction model: on, trained on %d cooks. Tested on cooks it hadn't seen, it cut the average miss from %.1f%% to %.1f%%.\n", c.NCooks, c.ErrBefore, c.ErrAfter)
+	default:
+		fmt.Fprintf(out, "Correction model: off. Tested on cooks it hadn't seen, it didn't help enough (average miss %.1f%% without it, %.1f%% with it, %d cooks).\n", c.ErrBefore, c.ErrAfter, c.NCooks)
 	}
 	fmt.Fprintln(out, "If the dashboard is running, restart it to use the new model.")
 }

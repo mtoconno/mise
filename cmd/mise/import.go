@@ -122,7 +122,7 @@ func importFile(ctx context.Context, st *store.Store, path string, learn, force 
 	// history shows: otherwise it only runs for cooks that train the model.
 	if c.TargetReachedAt != nil {
 		if a, ok := estimator.Analyze(estimator.CookHistory{
-			Meat: c.Meat, WeightLb: c.WeightLb, TargetF: c.TargetF, StartedAt: c.StartedAt,
+			Meat: c.Meat, WeightLb: c.WeightLb, ThicknessIn: c.ThicknessIn, TargetF: c.TargetF, StartedAt: c.StartedAt,
 			TargetReachedAt: *c.TargetReachedAt, WrappedAt: c.WrappedAt, Samples: store.Samples(ic.Readings),
 			Spritzes: ic.Spritzes, Predictions: store.Records(ic.Predictions),
 		}); ok {
