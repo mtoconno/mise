@@ -598,7 +598,22 @@ func (m *Manager) pointLocked(now time.Time) (store.Reading, bool) {
 	if c.MeatF == nil && c.PitF == nil {
 		return store.Reading{}, false
 	}
+	// Mid-cook, a probe that says it is out of the meat isn't reading the
+	// meat, nor (on a table, say) the pit. It still shows on the dashboard.
+	out := m.active != nil && c.NotInserted
+	if out {
+		c.MeatF, c.SurfaceF = nil, nil
+		if c.PitSource == "probe_ambient" {
+			c.PitF = nil
+		}
+		if c.PitF == nil {
+			return store.Reading{}, false
+		}
+	}
 	r := store.Reading{T: now, PitF: c.PitF, CoreF: c.MeatF, SurfaceF: c.SurfaceF, SetpointF: c.SetpointF, FanPct: c.FanPct, LidOpen: c.LidOpen}
+	if out {
+		return r, true
+	}
 	ps := m.inUseLocked(now)
 	if len(ps) > 0 {
 		r.AmbientF = f64(meanAmbient(ps))
@@ -663,7 +678,7 @@ func (m *Manager) maybeEstimateLocked(now time.Time) {
 			m.log.Info("target reached", "cook", c.ID, "elapsed", now.Sub(c.StartedAt).Round(time.Minute))
 		}
 	}
-	if now.Sub(m.lastPred) >= m.cfg.PredictionInterval && !finished && cur.MeatF != nil {
+	if now.Sub(m.lastPred) >= m.cfg.PredictionInterval && !finished && !e.CheckProbe && cur.MeatF != nil {
 		m.lastPred = now
 		pr := store.Prediction{
 			T: now, CoreF: *cur.MeatF, Progress: e.Progress, Phase: e.Phase,

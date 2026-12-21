@@ -15,6 +15,8 @@ type Sample struct {
 	// AmbientF is the probe's own ambient sensor (the part outside the
 	// meat), 0 when unknown. Its fall is how a pull from the heat shows.
 	AmbientF float64 `json:"ambient_f,omitempty"`
+	// SetF is the Engine's set point at the time, 0 without one.
+	SetF float64 `json:"set_f,omitempty"`
 	// LidOpen is the Engine's lid-open flag. Without an Engine a lid opening
 	// shows only as a dip in the pit reading, which the fit also catches.
 	LidOpen bool `json:"lid_open,omitempty"`
@@ -110,6 +112,10 @@ type Estimate struct {
 	// plan made at the start (see settle).
 	Settling bool `json:"settling,omitempty"`
 
+	// CheckProbe: the core reading stopped coming from the meat (see
+	// exposed.go), so the estimate is carrying on from the last good one.
+	CheckProbe bool `json:"check_probe,omitempty"`
+
 	Confidence string   `json:"confidence"` // low / medium / high
 	Warnings   []string `json:"warnings,omitempty"`
 }
@@ -141,6 +147,7 @@ const wrapTauFactor = 0.92
 // pre-stall) heating, and predictions put them back where they apply.
 type tauMods struct {
 	postStall float64    // multiplier once the stall is over (learned; 1 = none)
+	postSlope float64    // how that heating changes per F (see postTauScale)
 	wrappedAt *time.Time // foil/paper from here on
 }
 
@@ -151,12 +158,14 @@ func (m tauMods) post() float64 {
 	return m.postStall
 }
 
-// at is the multiplier for heating that starts at bin a; afterStall says
-// whether that stretch is past the stall.
-func (m tauMods) at(a bin, afterStall bool) float64 {
+// at is the multiplier for heating from bin a to bin b; afterStall says
+// whether that stretch is past the stall. It is relative to tauScale(gamma),
+// which the fit applies to every stretch.
+func (m tauMods) at(p Preset, gamma float64, a, b bin, afterStall bool) float64 {
 	f := 1.0
 	if afterStall {
-		f *= m.post()
+		T := (a.core + b.core) / 2
+		f *= m.post() * postTauScale(p, gamma, m.postSlope, T) / tauScale(gamma, T)
 	}
 	if m.wrappedAt != nil && !a.t.Before(*m.wrappedAt) {
 		f *= wrapTauFactor
@@ -188,6 +197,7 @@ type stallState struct {
 	done         bool    // stall finished (or skipped past)
 	active       bool    // currently stalled
 	remainingMin float64 // when active
+	startF       float64 // when active: the core temperature it began at
 }
 
 // Heating slows as the meat warms: surface evaporation grows with
@@ -212,14 +222,52 @@ func newtonMinutes(tau140, gamma, tp, t0, t1 float64) float64 {
 	return math.Max(m, 0)
 }
 
-// stallOnsetF is where the stall is expected to begin; the stall itself is a
-// plateau (a few degrees of creep), after which heating resumes.
+// After the stall the surface has dried, so evaporation no longer grows as
+// the meat warms and gamma stops applying. Heating then tends to hold steady
+// or pick up toward the end. The time constant becomes linear in its own
+// right:
+//
+//	tau(T) = tau(pivot) * (1 + slope*(T-pivot))
+//
+// slope is learned from your cooks (0: constant; negative: speeds up). The
+// pivot is the middle of the post-stall range, so slope and the overall
+// level (the post-stall factor) can be learned separately.
+const (
+	minPostSlope = -0.015
+	maxPostSlope = 0.008
+)
+
+func postPivotF(p Preset) float64 { return (p.StallEndF + p.TargetF) / 2 }
+
+// postTauScale is tau(T)/tau140 after the stall, before the post-stall factor.
+func postTauScale(p Preset, gamma, slope, T float64) float64 {
+	pivot := postPivotF(p)
+	return tauScale(gamma, pivot) * math.Max(1+slope*(T-pivot), 0.2)
+}
+
+// postStallMinutes is the time to heat from t0 to t1 after the stall, in
+// closed form (as newtonMinutes, with postTauScale for the time constant).
+func postStallMinutes(p Preset, tau140, gamma, slope, tp, t0, t1 float64) float64 {
+	if t1 <= t0 {
+		return 0
+	}
+	pivot := postPivotF(p)
+	a := 1 + slope*(tp-pivot)
+	m := tau140 * tauScale(gamma, pivot) * (a*math.Log((tp-t0)/(tp-t1)) - slope*(t1-t0))
+	return math.Max(m, 0)
+}
+
+// stallOnsetF is where the stall is expected to begin. The core still climbs
+// a little during the stall (Params.StallClimbF), and that climb is part of
+// the stall's length: heating resumes from where the stall leaves off, not
+// from where it began.
 func stallOnsetF(p Preset) float64 { return (p.StallStartF + p.StallEndF) / 2 }
 
 // minutesToTarget integrates the piecewise model from core temperature T.
 // tau is the heating time constant before the stall; after it, heating runs
-// at tau*post (the surface has dried, so it can differ).
-func minutesToTarget(p Preset, T, tp, target, tau, post, gamma, totalStall float64, st stallState) float64 {
+// at tau*post, changing by postSlope per F (the surface has dried, so both
+// can differ).
+func minutesToTarget(p Preset, T, tp, target, tau, post, gamma, postSlope, totalStall, climb float64, st stallState) float64 {
 	if T >= target {
 		return 0
 	}
@@ -227,22 +275,24 @@ func minutesToTarget(p Preset, T, tp, target, tau, post, gamma, totalStall float
 	if !p.Stall || target <= p.StallEndF {
 		return newtonMinutes(tau, gamma, tp, T, target)
 	}
-	tauPost := tau * post
 	onset := stallOnsetF(p)
+	after := func(from float64) float64 {
+		return postStallMinutes(p, tau*post, gamma, postSlope, tp, from, target)
+	}
 	switch {
 	case st.done:
-		return newtonMinutes(tauPost, gamma, tp, T, target)
+		return after(T)
 	case st.active:
-		return st.remainingMin + newtonMinutes(tauPost, gamma, tp, T, target)
+		return st.remainingMin + after(math.Max(T, st.startF+climb))
 	case T < onset:
-		return newtonMinutes(tau, gamma, tp, T, onset) + totalStall + newtonMinutes(tauPost, gamma, tp, onset, target)
+		return newtonMinutes(tau, gamma, tp, T, onset) + totalStall + after(onset+climb)
 	case T < p.StallEndF:
 		// Past the expected onset with no stall yet: it may still come, with
 		// a likelihood that fades toward the top of the band.
 		frac := (p.StallEndF - T) / (p.StallEndF - onset)
-		return frac*totalStall + newtonMinutes(tauPost, gamma, tp, T, target)
+		return frac*totalStall + after(T+frac*climb)
 	}
-	return newtonMinutes(tauPost, gamma, tp, T, target)
+	return after(T)
 }
 
 // ---------------------------------------------------------------------------
@@ -253,7 +303,9 @@ type bin struct {
 	core float64
 	pit  float64
 	hasP bool
-	lid  bool // a lid-open reading fell in this minute
+	lid  bool    // a lid-open reading fell in this minute
+	amb  float64 // the probe's own ambient sensor, 0 when unknown
+	set  float64 // the Engine's set point, 0 when unknown
 }
 
 // toBins averages samples into one-minute bins.
@@ -286,6 +338,12 @@ func toBins(samples []Sample, fallbackPit float64) []bin {
 		}
 		n++
 		cur.lid = cur.lid || s.LidOpen
+		if s.AmbientF > 0 {
+			cur.amb = s.AmbientF
+		}
+		if s.SetF > 0 {
+			cur.set = s.SetF
+		}
 		sumC += s.CoreF
 		if s.PitF > 0 {
 			np++
@@ -487,7 +545,9 @@ func fitAndDetect(bins []bin, p Preset, target, gamma, theta0, theta0SD float64,
 		ex.loF, ex.hiF = p.StallStartF-5, p.StallEndF+5
 	}
 	// Before the stall is located, heating above the band counts as post-stall.
-	above := func(a, b bin) float64 { return mods.at(a, p.Stall && math.Min(a.core, b.core) > p.StallEndF+5) }
+	above := func(a, b bin) float64 {
+		return mods.at(p, gamma, a, b, p.Stall && math.Min(a.core, b.core) > p.StallEndF+5)
+	}
 	fit := fitTheta(bins, target, gamma, theta0, theta0SD, ex, now, halfLife, above)
 	if !p.Stall {
 		return fit, nil, nil
@@ -503,7 +563,7 @@ func fitAndDetect(bins []bin, p Preset, target, gamma, theta0, theta0SD float64,
 	mult := above
 	if end != nil {
 		e := *end
-		mult = func(a, b bin) float64 { return mods.at(a, !a.t.Before(e)) }
+		mult = func(a, b bin) float64 { return mods.at(p, gamma, a, b, !a.t.Before(e)) }
 	}
 	fit2 := fitTheta(bins, target, gamma, theta0, theta0SD, ex2, now, halfLife, mult)
 	if fit2.n >= fit.n {
@@ -519,12 +579,12 @@ func fitAndDetect(bins []bin, p Preset, target, gamma, theta0, theta0SD float64,
 // cook to cook, so the readings since the stall ended are fitted on their own,
 // shrunk toward the learned factor: a few minutes of data barely move it, an
 // hour or more speaks for itself.
-func livePostStall(bins []bin, p Preset, target, gamma, theta, prior float64, end time.Time, logSD float64, wrappedAt *time.Time, spritzes []time.Time, now time.Time) float64 {
+func livePostStall(bins []bin, p Preset, target, gamma, theta, prior, slope float64, end time.Time, logSD float64, wrappedAt *time.Time, spritzes []time.Time, now time.Time) float64 {
 	const settle = 10 * time.Minute // the climb out of the stall is not yet steady
 	bins = bridgeDips(bins, spritzes)
 	ex := exclusion{before: end.Add(settle)}
-	mods := tauMods{wrappedAt: wrappedAt}
-	mult := func(a, b bin) float64 { return mods.at(a, false) }
+	mods := tauMods{postSlope: slope, wrappedAt: wrappedAt}
+	mult := func(a, b bin) float64 { return mods.at(p, gamma, a, b, true) }
 	th0 := theta / prior
 	f := fitTheta(bins, target, gamma, th0, 2*th0*logSD, ex, now, 30*time.Minute, mult)
 	if f.n == 0 {
@@ -615,8 +675,10 @@ type mcInput struct {
 	T, tp, target float64
 	theta, thSD   float64 // 1/tau140, per minute
 	post          float64 // tau multiplier after the stall
+	postSlope     float64 // and its change per F
 	gamma         float64
 	stallTotal    float64 // expected stall, unwrapped minutes
+	climb         float64 // F the core gains during it
 	stallSD       float64 // log SD of stall length
 	st            stallState
 	stallUsed     float64 // during a stall: unwrapped minutes already spent
@@ -669,7 +731,7 @@ func quantiles(in mcInput) (p10, p50, p90 float64) {
 		if post <= 0 {
 			post = 1
 		}
-		out[i] = minutesToTarget(in.p, in.T, tp, in.target, 1/th, post, in.gamma, total, st)
+		out[i] = minutesToTarget(in.p, in.T, tp, in.target, 1/th, post, in.gamma, in.postSlope, total, in.climb, st)
 	}
 	sort.Float64s(out)
 	return out[n/10], out[n/2], out[n*9/10]
@@ -700,8 +762,8 @@ func Plan(prof Profile, prm Params, startCoreF float64, now time.Time) Estimate 
 	}
 	in := mcInput{
 		p: p, T: startCoreF, tp: prof.PitF, target: prof.TargetF,
-		theta: 1 / tau, thSD: prm.KLogSD / tau, post: prm.PostStall(), gamma: prm.Gamma,
-		stallTotal: expectedStallMinutes(p, prm, prof.WeightLb, prof.PitF, false), stallSD: prm.StallLogSD,
+		theta: 1 / tau, thSD: prm.KLogSD / tau, post: prm.PostStall(), postSlope: prm.PostStallSlope, gamma: prm.Gamma,
+		stallTotal: expectedStallMinutes(p, prm, prof.WeightLb, prof.PitF, false), stallSD: prm.StallLogSD, climb: prm.StallClimb(),
 		wrapped: wrapped, pitSD: 10,
 	}
 	p10, p50, p90 := quantiles(in)
@@ -735,6 +797,21 @@ func Plan(prof Profile, prm Params, startCoreF float64, now time.Time) Estimate 
 
 // Run produces the live estimate for an in-progress cook.
 func Run(in Input) Estimate {
+	p, _ := Lookup(in.Profile.Meat)
+	k := in.Params.KMinutes
+	if k == 0 {
+		k = p.KMinutes
+	}
+	var exposed bool
+	in.Samples, exposed = meatSamples(in.Samples, tauFor(p, k, in.Profile.WeightLb), in.Profile.PitF)
+	if n := len(in.Samples); n > 0 && (exposed || in.Now.Sub(in.Samples[n-1].T) > staleAfter) {
+		return carryOn(in, exposed)
+	}
+	return runOn(in)
+}
+
+// runOn is Run on readings known to be from the meat.
+func runOn(in Input) Estimate {
 	prof := in.Profile
 	orig := prof // TargetF below becomes the pull temperature
 	p, _ := Lookup(prof.Meat)
@@ -759,9 +836,13 @@ func Run(in Input) Estimate {
 	startCore := bins[0].core
 	core := last.core
 
-	// Pit forecast: controller set point beats recent average beats plan.
+	// Pit forecast: the controller's set point (and how far off it this pit
+	// runs) beats the recent average beats the plan.
 	pitF := in.PitSetpointF
 	pitSD := 6.0
+	if pitF > 0 {
+		pitF += pitOffset(bins, in.PitSetpointF)
+	}
 	if pitF <= 0 {
 		pitF = recentPit(bins, now, 15*time.Minute, prof.PitF)
 		pitSD = 12
@@ -802,7 +883,7 @@ func Run(in Input) Estimate {
 	// Prior tau and live fit.
 	tau0 := tauFor(p, prm.KMinutes, prof.WeightLb)
 	theta0 := 1 / tau0
-	mods := tauMods{postStall: prm.PostStall(), wrappedAt: prof.WrappedAt}
+	mods := tauMods{postStall: prm.PostStall(), postSlope: prm.PostStallSlope, wrappedAt: prof.WrappedAt}
 	fit, stallStart, stallEnd := fitAndDetect(bins, p, prof.TargetF, prm.Gamma, theta0, theta0*prm.KLogSD, in.Spritzes, now, 2*time.Hour, mods)
 	// The fit measures baseline heating (wrap and post-stall divided out), so
 	// the wrap speed-up applies in full from the moment of wrapping.
@@ -812,7 +893,7 @@ func Run(in Input) Estimate {
 	}
 	post := prm.PostStall()
 	if stallEnd != nil {
-		post = livePostStall(bins, p, prof.TargetF, prm.Gamma, fit.theta, post, *stallEnd, prm.KLogSD, prof.WrappedAt, in.Spritzes, now)
+		post = livePostStall(bins, p, prof.TargetF, prm.Gamma, fit.theta, post, prm.PostStallSlope, *stallEnd, prm.KLogSD, prof.WrappedAt, in.Spritzes, now)
 	}
 
 	e := Estimate{
@@ -874,7 +955,7 @@ func Run(in Input) Estimate {
 	var stallUsed float64
 	switch {
 	case stallStart != nil && stallEnd == nil:
-		st.active = true
+		st.active, st.startF = true, e.StallTempF
 		e.Phase = PhaseStall
 		elapsed := now.Sub(*stallStart).Minutes()
 		e.StallElapsedMin = elapsed
@@ -917,9 +998,9 @@ func Run(in Input) Estimate {
 	p10, p50, p90 := quantiles(mcInput{
 		p: p, T: core, tp: pitF, target: prof.TargetF,
 		theta: 1 / tau, thSD: (1 / tau) * fit.thetaSD / fit.theta, // same relative SD
-		post:       post,
+		post: post, postSlope: prm.PostStallSlope,
 		gamma:      prm.Gamma,
-		stallTotal: totalStall, stallSD: stallSD, st: st, stallUsed: stallUsed,
+		stallTotal: totalStall, stallSD: stallSD, climb: prm.StallClimb(), st: st, stallUsed: stallUsed,
 		wrapped: wrapped, pitSD: pitSD,
 	})
 	e.SpritzCount = len(in.Spritzes)
@@ -1042,6 +1123,44 @@ func confidence(nCooks, fitPoints int, progress float64) string {
 	default:
 		return "low"
 	}
+}
+
+// pitOffset is how far from its set point the pit has been running: the
+// median over the latest half hour of settled readings. Settled means the lid
+// is shut and the pit has had time to come up to temperature, at the start
+// and after each change of set point. 0 until there is enough of that.
+func pitOffset(bins []bin, setF float64) float64 {
+	const (
+		warmup  = 45 * time.Minute // from the start of the cook
+		settle  = 30 * time.Minute // after a new set point
+		want    = 30               // readings (minutes)
+		atLeast = 10
+		maxOff  = 30.0
+	)
+	dip := pitDips(bins)
+	at := func(b bin) float64 {
+		if b.set > 0 {
+			return b.set
+		}
+		return setF
+	}
+	var v []float64
+	var changed time.Time
+	for i, b := range bins {
+		if i > 0 && math.Abs(at(b)-at(bins[i-1])) > 1 {
+			changed = b.t
+		}
+		if !b.hasP || dip[i] || b.t.Sub(bins[0].t) < warmup || (!changed.IsZero() && b.t.Sub(changed) < settle) {
+			continue
+		}
+		v = append(v, b.pit-at(b))
+	}
+	if len(v) < atLeast {
+		return 0
+	}
+	v = append([]float64(nil), v[max(len(v)-want, 0):]...)
+	sort.Float64s(v)
+	return clamp(v[len(v)/2], -maxOff, maxOff)
 }
 
 // recentPit is the median pit temperature over the window: robust to the

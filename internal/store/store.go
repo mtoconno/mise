@@ -441,6 +441,9 @@ func Samples(rs []Reading) []estimator.Sample {
 		if r.AmbientF != nil {
 			s.AmbientF = *r.AmbientF
 		}
+		if r.SetpointF != nil {
+			s.SetF = *r.SetpointF
+		}
 		out = append(out, s)
 	}
 	return out
