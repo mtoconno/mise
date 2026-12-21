@@ -91,6 +91,10 @@ func Write(w io.Writer, c *store.Cook, rs []store.Reading, ps []store.Prediction
 	if c.InitialEstimateS != nil {
 		initial = num(*c.InitialEstimateS/60, 0)
 	}
+	thick := "" // not measured
+	if c.ThicknessIn > 0 {
+		thick = num(c.ThicknessIn, 2)
+	}
 	// Header block: the first field names the value; Meat also carries the
 	// cut's display name.
 	header := [][]string{
@@ -100,6 +104,7 @@ func Write(w io.Writer, c *store.Cook, rs []store.Reading, ps []store.Prediction
 		{"Cook", c.Name},
 		{"Meat", c.Meat, p.Name},
 		{"Weight (lb)", num(c.WeightLb, 2)},
+		{"Thickness (in)", thick},
 		{"Target (F)", num(c.TargetF, 1)},
 		{"Pit plan (F)", num(c.PitF, 0)},
 		{"Carryover", onOff[c.Carryover]},

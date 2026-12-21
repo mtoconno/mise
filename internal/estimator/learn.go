@@ -26,7 +26,10 @@ type PredictionRecord struct {
 type CookHistory struct {
 	Meat            string
 	WeightLb        float64
+	ThicknessIn     float64 // 0: not measured
 	TargetF         float64
+	PitF            float64 // planned
+	Carryover       bool
 	StartedAt       time.Time
 	TargetReachedAt time.Time
 	WrappedAt       *time.Time
@@ -43,7 +46,16 @@ type CookHistory struct {
 //	4: carryover for every cut, low-and-slow ones included.
 //	5: how heating changes after the stall (post-stall slope), how far the
 //	   core climbs during it, and readings from an exposed probe left out.
-const AnalysisVersion = 5
+//	6: short cooks (thin steaks) analysed too: less of the start is left out
+//	   for cuts that heat quickly.
+const AnalysisVersion = 6
+
+// What a cook needs to be learned from: this long a log, and this much
+// steady heating in it. Little of it also counts for little (see Learn).
+const (
+	minCookMinutes = 12
+	minHeatMinutes = 8
+)
 
 // CookAnalysis is what was learned from one completed cook.
 type CookAnalysis struct {
@@ -125,9 +137,9 @@ func Analyze(c CookHistory) (CookAnalysis, bool) {
 		k := sort.Search(len(heat), func(i int) bool { return heat[i].T.After(c.TargetReachedAt) })
 		heat = heat[:k]
 	}
-	heat, _ = meatSamples(heat, tauFor(p, p.KMinutes, c.WeightLb), p.PitF)
+	heat, _ = meatSamples(heat, tauFor(p, p.KMinutes, c.WeightLb, c.ThicknessIn), p.PitF)
 	bins := trimWarmup(toBins(heat, 0))
-	if len(bins) < 30 || a.ActualMinutes <= 0 {
+	if len(bins) < minCookMinutes || a.ActualMinutes <= 0 {
 		return a, false
 	}
 	a.StartCoreF = bins[0].core
@@ -146,11 +158,11 @@ func Analyze(c CookHistory) (CookAnalysis, bool) {
 
 	// Unregularised whole-cook fit (a very weak prior just for stability),
 	// choosing the heating slow-down gamma that best explains the curve.
-	tau0 := tauFor(p, p.KMinutes, c.WeightLb)
+	tau0 := tauFor(p, p.KMinutes, c.WeightLb, c.ThicknessIn)
 	// Locate the stall once, so every gamma below is scored on exactly the
 	// same readings (comparable residuals).
 	_, s, e := fitAndDetect(bins, p, c.TargetF, DefaultParams(p).Gamma, 1/tau0, 10/tau0, c.Spritzes, time.Time{}, 0, tauMods{wrappedAt: c.WrappedAt})
-	ex := exclusion{before: bins[0].t.Add(time.Duration(math.Max(30, 0.12*tau0) * float64(time.Minute)))}
+	ex := exclusion{before: bins[0].t.Add(time.Duration(lagMinutes(tau0) * float64(time.Minute)))}
 	switch {
 	case s != nil:
 		ex.from = s.Add(-10 * time.Minute)
@@ -189,7 +201,7 @@ func Analyze(c CookHistory) (CookAnalysis, bool) {
 		for gg := 0.0; gg <= maxGamma+1e-9; gg += 0.0005 {
 			mult := func(x, y bin) float64 { return mods.at(p, gg, x, y, e != nil && !x.t.Before(*e)) }
 			f := fitTheta(fb, c.TargetF, gg, 1/tau0, 10/tau0, ex, time.Time{}, 0, mult)
-			if f.n < 20 || f.sw == 0 {
+			if f.n < minHeatMinutes || f.sw == 0 {
 				continue
 			}
 			if score := f.sse / f.sw; score < best {
@@ -197,7 +209,7 @@ func Analyze(c CookHistory) (CookAnalysis, bool) {
 			}
 		}
 	}
-	if fit.n < 20 {
+	if fit.n < minHeatMinutes {
 		return a, false
 	}
 	a.Gamma = g
@@ -205,13 +217,13 @@ func Analyze(c CookHistory) (CookAnalysis, bool) {
 		a.PostStallFactor = post
 	}
 	tau := 1 / fit.theta
-	a.KMinutes = tau / math.Pow(math.Max(c.WeightLb, 0.5), p.Alpha)
+	a.KMinutes = kFor(p, tau, c.WeightLb, c.ThicknessIn)
 	a.FitPoints = fit.n
 
 	// What did each spritz cost?
 	a.SpritzCount = len(c.Spritzes)
 	a.SpritzEveryMin = spritzInterval(c.Spritzes)
-	lag := math.Max(30, 0.12*tau)
+	lag := lagMinutes(tau)
 	lagEnd := bins[0].t.Add(time.Duration(lag * float64(time.Minute)))
 	a.SpritzCosts = measureSpritzCosts(bins, c.Spritzes, tau, a.Gamma, c.TargetF, lagEnd, s, e)
 
@@ -451,6 +463,27 @@ func LearnAnimal(cooks []LearnInput) AnimalFactors {
 	}
 	af.NCooks = len(cooks)
 	return af
+}
+
+// ParamsFrom is a cut's model learned from these cooks (newest first; cooks
+// of other animals are ignored). The cut's prior is built from the *other*
+// cuts of its meat type only, so its own cooks aren't counted twice. With no
+// cooks of its own it is that prior.
+func ParamsFrom(cut string, cooks []LearnInput) Params {
+	preset, _ := Lookup(cut)
+	var own, others []LearnInput
+	for _, in := range cooks {
+		if in.History.Meat == cut {
+			own = append(own, in)
+		} else if p, _ := Lookup(in.History.Meat); p.Animal == preset.Animal {
+			others = append(others, in)
+		}
+	}
+	prior := PriorFor(preset, LearnAnimal(others))
+	if len(own) == 0 {
+		return prior
+	}
+	return Learn(cut, own, prior)
 }
 
 // PriorFor is the starting point for a cut: its defaults adjusted by what

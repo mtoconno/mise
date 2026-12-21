@@ -245,6 +245,12 @@ function renderSide() {
     const sns = cook.probe_serial.split(",");
     fact(f, sns.length > 1 ? "Probes" : "Probe", sns.map(probeLabel).join(", "));
   }
+  const usual = usualThickness(cook.meat);
+  $("c-thick-row").hidden = !usual;
+  if (usual && document.activeElement !== $("c-thick")) {
+    $("c-thick").placeholder = `usually ${usual}`;
+    $("c-thick").value = cook.thickness_in || "";
+  }
   setCarrySwitch(!!cook.carryover);
   renderCarryover(cook, s.estimate);
   $("btn-wrap").disabled = !!cook.wrapped_at;
@@ -272,6 +278,13 @@ function renderSide() {
   if (e.calibration) {
     const pct = Math.round((e.calibration - 1) * 100);
     fact(m, "Self-correction", `${pct > 0 ? "+" : ""}${pct}% (learned from past cooks)`);
+  }
+  const cm = s.correction;
+  if (cm) {
+    const pct = Math.round(((e.correction || 1) - 1) * 100);
+    fact(m, "Correction model", cm.on ? `On, ${pct > 0 ? "+" : ""}${pct}% now`
+      : cm.n_cooks < cm.need ? `Learning, ${cm.n_cooks} of ${cm.need} cooks`
+        : `Learning, no better yet (${cm.n_cooks} cooks)`);
   }
   fact(m, "Heating rate now", `${e.rate_f_per_hour >= 0 ? "+" : ""}${(ui.unit === "C" ? e.rate_f_per_hour * 5 / 9 : e.rate_f_per_hour).toFixed(1)}${deg()}/h`);
   if (e.stall_temp_f) {
@@ -981,10 +994,20 @@ $("back-live").addEventListener("click", () => {
 // ---------------------------------------------------------------------------
 // Start form
 
+// How thick a cut usually is, for the cuts where measuring it helps the
+// estimate; undefined for the rest.
+function usualThickness(id) {
+  const m = ui.meats.find((x) => x.id === id);
+  return m && m.thickness_in;
+}
+
 function applyMeatDefaults() {
   const m = ui.meats.find((x) => x.id === $("f-meat").value);
   if (!m) return;
   $("f-weight").value = m.default_weight_lb;
+  $("f-thick-row").hidden = !m.thickness_in;
+  $("f-thick").value = "";
+  $("f-thick").placeholder = m.thickness_in ? `usually ${m.thickness_in}` : "";
   $("f-target").value = Math.round(toUnit(m.target_f));
   $("f-pit").value = Math.round(toUnit(m.pit_f));
   updatePlan();
@@ -1116,6 +1139,7 @@ function formRequest() {
   return {
     meat: $("f-meat").value,
     weight_lb: parseFloat($("f-weight").value),
+    thickness_in: parseFloat($("f-thick").value) || 0,
     target_f: fromUnit(parseFloat($("f-target").value)),
     pit_f: fromUnit(parseFloat($("f-pit").value)),
     name: $("f-name").value,
@@ -1145,7 +1169,7 @@ function updatePlan() {
 }
 
 $("f-meat").addEventListener("change", applyMeatDefaults);
-for (const id of ["f-weight", "f-target", "f-pit"]) $(id).addEventListener("input", updatePlan);
+for (const id of ["f-weight", "f-thick", "f-target", "f-pit"]) $(id).addEventListener("input", updatePlan);
 
 $("start-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -1157,6 +1181,18 @@ $("start-form").addEventListener("submit", async (ev) => {
     await refresh();
   } catch (err) {
     $("start-err").textContent = err.message;
+  }
+});
+
+$("c-thick").addEventListener("change", async () => {
+  const cook = ui.state && ui.state.cook;
+  if (!cook) return;
+  try {
+    await api("PATCH", `/api/cooks/${cook.id}`, { thickness_in: parseFloat($("c-thick").value) || 0 });
+    await refresh();
+  } catch (err) {
+    $("c-thick").value = cook.thickness_in || "";
+    alert(err.message);
   }
 });
 

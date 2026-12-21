@@ -24,12 +24,15 @@ type Sample struct {
 
 // Profile describes the cook being estimated.
 type Profile struct {
-	Meat      string     `json:"meat"`
-	WeightLb  float64    `json:"weight_lb"`
-	TargetF   float64    `json:"target_f"`
-	PitF      float64    `json:"pit_f"` // planned pit temperature
-	StartedAt time.Time  `json:"started_at"`
-	WrappedAt *time.Time `json:"wrapped_at,omitempty"`
+	Meat     string  `json:"meat"`
+	WeightLb float64 `json:"weight_lb"`
+	// ThicknessIn is the thickest part of the meat, bone not counted, in
+	// inches; 0 means not measured.
+	ThicknessIn float64    `json:"thickness_in,omitempty"`
+	TargetF     float64    `json:"target_f"`
+	PitF        float64    `json:"pit_f"` // planned pit temperature
+	StartedAt   time.Time  `json:"started_at"`
+	WrappedAt   *time.Time `json:"wrapped_at,omitempty"`
 	// Carryover: TargetF is where the meat should end up after resting, and
 	// the cook ends at the lower pull temperature (see carryover.go). Off,
 	// the cook ends at TargetF.
@@ -44,6 +47,7 @@ type Input struct {
 	PitSetpointF float64 // controller set point (Engine), 0 if unknown
 	Params       Params
 	Spritzes     []time.Time // logged so far this cook, chronological
+	Correction   *Correction // the trained correction model, if any (see correct.go)
 }
 
 // Phases of a cook.
@@ -72,6 +76,9 @@ type Estimate struct {
 	// on itself. Calibration is the correction applied (1 = none).
 	ModelRemainingS float64 `json:"model_remaining_s"`
 	Calibration     float64 `json:"calibration,omitempty"`
+	// Correction is the correction model's factor (see correct.go), on top
+	// of Calibration; absent when it isn't applied.
+	Correction float64 `json:"correction,omitempty"`
 
 	TauMinutes    float64 `json:"tau_minutes"` // at 140F
 	Gamma         float64 `json:"gamma"`       // slow-down of heating per F
@@ -130,11 +137,16 @@ func (e *Estimate) setCarryover(c, finalF, pullF, riseF float64) {
 // ---------------------------------------------------------------------------
 // Physics helpers
 
-func tauFor(p Preset, k, weight float64) float64 {
+func tauFor(p Preset, k, weight, thick float64) float64 {
 	if weight <= 0 {
 		weight = p.DefaultWeight
 	}
-	return k * math.Pow(weight, p.Alpha)
+	return k * math.Pow(weight, p.Alpha) * p.ThicknessFactor(weight, thick)
+}
+
+// kFor is tauFor backwards: the coefficient a fitted time constant implies.
+func kFor(p Preset, tau, weight, thick float64) float64 {
+	return tau / (math.Pow(math.Max(weight, 0.5), p.Alpha) * p.ThicknessFactor(weight, thick))
 }
 
 const wrapStallFactor = 0.6 // wrapping shortens the evaporative stall
@@ -526,6 +538,13 @@ func disturbed(span []bin) bool {
 	return false
 }
 
+// lagMinutes is how long after the start the centre still lags the surface:
+// half an hour or more for a roast, less for a steak, which may be done in
+// not much longer than that.
+func lagMinutes(tau float64) float64 {
+	return math.Max(math.Min(30, 0.2*tau), 0.12*tau)
+}
+
 // fitAndDetect fits the heating rate and locates the stall in two passes:
 // first excluding the whole stall band to get an unbiased heating rate,
 // then, once the actual stall is located, excluding only that interval so
@@ -536,7 +555,7 @@ func fitAndDetect(bins []bin, p Preset, target, gamma, theta0, theta0SD float64,
 	// not penetrated yet), which the lumped model cannot describe.
 	var lagEnd time.Time
 	if len(bins) > 0 {
-		lag := math.Max(30, 0.12/theta0)
+		lag := lagMinutes(1 / theta0)
 		lagEnd = bins[0].t.Add(time.Duration(lag * float64(time.Minute)))
 	}
 	bins = bridgeDips(bins, spritzes)
@@ -754,7 +773,7 @@ func Plan(prof Profile, prm Params, startCoreF float64, now time.Time) Estimate 
 	finalF := prof.TargetF
 	pullF, riseF := PullTemp(carry, finalF, prof.PitF)
 	prof.TargetF = pullF
-	tau := tauFor(p, prm.KMinutes, prof.WeightLb)
+	tau := tauFor(p, prm.KMinutes, prof.WeightLb, prof.ThicknessIn)
 	wrapped := prof.WrappedAt != nil
 	stall := expectedStallMinutes(p, prm, prof.WeightLb, prof.PitF, wrapped)
 	if wrapped {
@@ -803,7 +822,7 @@ func Run(in Input) Estimate {
 		k = p.KMinutes
 	}
 	var exposed bool
-	in.Samples, exposed = meatSamples(in.Samples, tauFor(p, k, in.Profile.WeightLb), in.Profile.PitF)
+	in.Samples, exposed = meatSamples(in.Samples, tauFor(p, k, in.Profile.WeightLb, in.Profile.ThicknessIn), in.Profile.PitF)
 	if n := len(in.Samples); n > 0 && (exposed || in.Now.Sub(in.Samples[n-1].T) > staleAfter) {
 		return carryOn(in, exposed)
 	}
@@ -881,7 +900,7 @@ func runOn(in Input) Estimate {
 	}
 
 	// Prior tau and live fit.
-	tau0 := tauFor(p, prm.KMinutes, prof.WeightLb)
+	tau0 := tauFor(p, prm.KMinutes, prof.WeightLb, prof.ThicknessIn)
 	theta0 := 1 / tau0
 	mods := tauMods{postStall: prm.PostStall(), postSlope: prm.PostStallSlope, wrappedAt: prof.WrappedAt}
 	fit, stallStart, stallEnd := fitAndDetect(bins, p, prof.TargetF, prm.Gamma, theta0, theta0*prm.KLogSD, in.Spritzes, now, 2*time.Hour, mods)
@@ -898,7 +917,7 @@ func runOn(in Input) Estimate {
 
 	e := Estimate{
 		TauMinutes:    tau,
-		KMinutes:      tau / math.Pow(math.Max(prof.WeightLb, 0.5), p.Alpha),
+		KMinutes:      kFor(p, tau, prof.WeightLb, prof.ThicknessIn),
 		PriorKMinutes: prm.KMinutes,
 		Gamma:         prm.Gamma,
 		FitPoints:     fit.n,
@@ -1014,6 +1033,10 @@ func runOn(in Input) Estimate {
 	cal := prm.Calibration(e.Phase)
 	if cal != 1 {
 		e.Calibration = cal
+	}
+	if f := in.Correction.factor(prof, prm, e); f != 1 {
+		e.Correction = f
+		cal *= f
 	}
 	e.RemainingS, e.P10S, e.P90S = p50*60*cal, p10*60*cal, p90*60*cal
 
