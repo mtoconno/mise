@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mtoconno/mise/internal/estimator"
 	"github.com/mtoconno/mise/internal/store"
 	"github.com/mtoconno/mise/internal/telemetry"
 )
@@ -539,6 +540,60 @@ func TestDevicePredictionIsSeparate(t *testing.T) {
 	for _, p := range plain.Predictions() {
 		if p.DeviceRemainingS != nil {
 			t.Fatalf("a Combustion prediction appeared from nowhere: %+v", p)
+		}
+	}
+}
+
+// Pulling the only probe out mid-cook, whether or not the probe itself
+// notices, neither ends the cook nor is stored as the meat's temperature.
+func TestProbePulledMidCook(t *testing.T) {
+	for _, state := range []string{"not_inserted", "warming"} {
+		clk := &fakeClock{now: time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)}
+		m, st := newTestManager(t, clk)
+		core := 40.0
+		feed := func(minutes int, state string, out bool) {
+			for i := 0; i < minutes*4; i++ {
+				clk.Advance(15 * time.Second)
+				core += (250 - core) / 300 / 4
+				r := probe("AAAA0001", 1, core, 250)
+				if out {
+					r = probe("AAAA0001", 1, 235, 250)
+				}
+				r.Probe.Prediction = &telemetry.Prediction{State: state}
+				r.Time = clk.Now()
+				m.Ingest(r)
+			}
+		}
+		feed(1, "warming", false)
+		c, err := m.StartCook(context.Background(), StartRequest{Meat: "pork_shoulder", WeightLb: 8})
+		if err != nil {
+			t.Fatal(err)
+		}
+		feed(150, "warming", false)
+		feed(8, state, true)
+		s := m.State()
+		if s.Estimate.Phase == estimator.PhaseDone || !s.Estimate.CheckProbe {
+			t.Errorf("%s: probe out: phase %s, check probe %v", state, s.Estimate.Phase, s.Estimate.CheckProbe)
+		}
+		if s.Current.MeatF == nil || *s.Current.MeatF != 235 {
+			t.Errorf("%s: the live tile should still show what the probe reads", state)
+		}
+		feed(20, "warming", false)
+		s = m.State()
+		if s.Estimate.Phase == estimator.PhaseDone || s.Estimate.CheckProbe || s.Cook.TargetReachedAt != nil {
+			t.Errorf("%s: probe back in: phase %s, check probe %v, target reached %v", state, s.Estimate.Phase, s.Estimate.CheckProbe, s.Cook.TargetReachedAt)
+		}
+		if state == "not_inserted" {
+			rs, err := st.Readings(context.Background(), c.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range rs {
+				if r.CoreF != nil && *r.CoreF > 200 {
+					t.Errorf("stored %.0fF as the core while the probe was out", *r.CoreF)
+					break
+				}
+			}
 		}
 	}
 }

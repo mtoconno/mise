@@ -41,7 +41,9 @@ type CookHistory struct {
 //	2: the post-stall heating factor; wrap and post-stall divided out of k.
 //	3: carryover measured from the rest; heating fitted up to the target only.
 //	4: carryover for every cut, low-and-slow ones included.
-const AnalysisVersion = 4
+//	5: how heating changes after the stall (post-stall slope), how far the
+//	   core climbs during it, and readings from an exposed probe left out.
+const AnalysisVersion = 5
 
 // CookAnalysis is what was learned from one completed cook.
 type CookAnalysis struct {
@@ -52,6 +54,7 @@ type CookAnalysis struct {
 	StallMinutes    float64 `json:"stall_minutes"`     // observed stall length (0 if none)
 	StallRefMinutes float64 `json:"stall_ref_minutes"` // normalised to the preset reference
 	HadStall        bool    `json:"had_stall"`
+	StallClimbF     float64 `json:"stall_climb_f,omitempty"` // core rise from the start of the stall to its end
 	AvgPitF         float64 `json:"avg_pit_f"`
 	StartCoreF      float64 `json:"start_core_f"`
 	ActualMinutes   float64 `json:"actual_minutes"`
@@ -62,6 +65,9 @@ type CookAnalysis struct {
 	// PostStallFactor is how this cook's heating time constant after the
 	// stall compared with before it; 0 when it couldn't be measured.
 	PostStallFactor float64 `json:"post_stall_factor,omitempty"`
+	// PostStallSlope is how heating changed per F after the stall (see
+	// postTauScale); nil when there was too little of it to tell.
+	PostStallSlope *float64 `json:"post_stall_slope,omitempty"`
 	// Carryover, when the probe stayed in through the rest: the rise seen
 	// and the coefficient it implies (see carryover.go); 0 when not seen.
 	CarryoverC     float64 `json:"carryover_c,omitempty"`
@@ -76,6 +82,29 @@ var postStallGrid = func() []float64 {
 	}
 	return out
 }()
+
+// measurePostSlope finds how the heating time constant changed per degree
+// between the end of the stall and the target. The overall level is left
+// free, so this measures only the shape. It needs about three quarters of an
+// hour of steady heating.
+func measurePostSlope(bins []bin, p Preset, target, theta0 float64, end time.Time, wrappedAt *time.Time) (float64, bool) {
+	ex := exclusion{before: end.Add(10 * time.Minute)}
+	best, slope, ok := math.Inf(1), 0.0, false
+	for i := 0; ; i++ {
+		s := minPostSlope + 0.001*float64(i)
+		if s > maxPostSlope+1e-9 {
+			return slope, ok
+		}
+		mods := tauMods{postSlope: s, wrappedAt: wrappedAt}
+		f := fitTheta(bins, target, 0, theta0, 10*theta0, ex, time.Time{}, 0, func(a, b bin) float64 { return mods.at(p, 0, a, b, true) })
+		if f.n < 45 || f.sw == 0 {
+			return 0, false
+		}
+		if score := f.sse / f.sw; score < best {
+			best, slope, ok = score, s, true
+		}
+	}
+}
 
 // Analyze refits the physics model to a completed cook.
 func Analyze(c CookHistory) (CookAnalysis, bool) {
@@ -96,6 +125,7 @@ func Analyze(c CookHistory) (CookAnalysis, bool) {
 		k := sort.Search(len(heat), func(i int) bool { return heat[i].T.After(c.TargetReachedAt) })
 		heat = heat[:k]
 	}
+	heat, _ = meatSamples(heat, tauFor(p, p.KMinutes, c.WeightLb), p.PitF)
 	bins := trimWarmup(toBins(heat, 0))
 	if len(bins) < 30 || a.ActualMinutes <= 0 {
 		return a, false
@@ -136,6 +166,7 @@ func Analyze(c CookHistory) (CookAnalysis, bool) {
 	// The post-stall factor needs a complete stall with a good stretch of
 	// heating after it; otherwise it stays at 1 and isn't learned from.
 	posts := []float64{1}
+	slope := 0.0
 	if s != nil && e != nil {
 		after := 0
 		for _, b := range fb {
@@ -146,14 +177,17 @@ func Analyze(c CookHistory) (CookAnalysis, bool) {
 		if after >= 30 {
 			posts = postStallGrid
 		}
+		if v, ok := measurePostSlope(fb, p, c.TargetF, 1/tau0, *e, c.WrappedAt); ok {
+			slope, a.PostStallSlope = v, &v
+		}
 	}
 	var fit fitResult
 	var g, post float64
 	best := math.Inf(1)
 	for _, r := range posts {
-		mods := tauMods{postStall: r, wrappedAt: c.WrappedAt}
-		mult := func(x, y bin) float64 { return mods.at(x, e != nil && !x.t.Before(*e)) }
+		mods := tauMods{postStall: r, postSlope: slope, wrappedAt: c.WrappedAt}
 		for gg := 0.0; gg <= maxGamma+1e-9; gg += 0.0005 {
+			mult := func(x, y bin) float64 { return mods.at(p, gg, x, y, e != nil && !x.t.Before(*e)) }
 			f := fitTheta(fb, c.TargetF, gg, 1/tau0, 10/tau0, ex, time.Time{}, 0, mult)
 			if f.n < 20 || f.sw == 0 {
 				continue
@@ -183,6 +217,11 @@ func Analyze(c CookHistory) (CookAnalysis, bool) {
 
 	if s != nil && e != nil {
 		a.HadStall = true
+		if x, ok := coreAt(fb, *s); ok {
+			if y, ok := coreAt(fb, *e); ok {
+				a.StallClimbF = clamp(y.core-x.core, 0, maxStallClimbF)
+			}
+		}
 		a.StallMinutes = e.Sub(*s).Minutes()
 		// Time spritzes added stays in: it is part of how your stalls go.
 		used := a.StallMinutes
@@ -226,6 +265,8 @@ func Learn(meat string, cooks []LearnInput, prior Params) Params {
 	var ss, sws []float64
 	var gw, gSum float64
 	var pw, pSum float64
+	var slw, slSum float64
+	var clw, clSum float64
 	var cw, cSum float64
 	for i, c := range cooks {
 		w := math.Pow(0.5, float64(i)/20)
@@ -236,6 +277,14 @@ func Learn(meat string, cooks []LearnInput, prior Params) Params {
 		if r := c.Analysis.PostStallFactor; p.Stall && r > 0 {
 			pSum += w * math.Log(r)
 			pw += w
+		}
+		if s := c.Analysis.PostStallSlope; p.Stall && s != nil {
+			slSum += w * *s
+			slw += w
+		}
+		if p.Stall && c.Analysis.HadStall {
+			clSum += w * c.Analysis.StallClimbF
+			clw += w
 		}
 		// A cook with little usable heating data (a short or patchy log)
 		// says less about k and gamma than a long clean one.
@@ -275,6 +324,12 @@ func Learn(meat string, cooks []LearnInput, prior Params) Params {
 	}
 	if pw > 0 {
 		out.PostStallFactor = clamp(math.Exp((n0*math.Log(def.PostStall())+pSum)/(n0+pw)), 0.4, 2.5)
+	}
+	if clw > 0 {
+		out.StallClimbF = clamp((n0*def.StallClimb()+clSum)/(n0+clw), minStallClimbF, maxStallClimbF)
+	}
+	if slw > 0 {
+		out.PostStallSlope = clamp((n0*def.PostStallSlope+slSum)/(n0+slw), minPostSlope, maxPostSlope)
 	}
 	if cw > 0 {
 		out.CarryoverC = clamp(math.Exp((n0*math.Log(def.Carry(p))+cSum)/(n0+cw)), minCarryoverC, maxCarryoverC)
@@ -332,6 +387,8 @@ type AnimalFactors struct {
 	StallLog   float64 `json:"stall_log"`
 	GammaDelta float64 `json:"gamma_delta"`
 	PostLog    float64 `json:"post_log"` // log of the post-stall factor
+	PostSlope  float64 `json:"post_slope,omitempty"`
+	ClimbDelta float64 `json:"climb_delta,omitempty"` // F more (or less) climb in the stall than the default
 	// CarryLog: log of how your rests compare with the default carryover
 	// (resting habits: tented or not, board or pan).
 	CarryLog      float64 `json:"carry_log,omitempty"`
@@ -347,7 +404,7 @@ type AnimalFactors struct {
 func LearnAnimal(cooks []LearnInput) AnimalFactors {
 	const n0 = 3.0
 	var af AnimalFactors
-	var kw, ks, sw, ss, gw, gs, pw, ps, cw, cs float64
+	var kw, ks, sw, ss, gw, gs, pw, ps, slw, sls, clw, cls, cw, cs float64
 	var all []LearnInput
 	for i, c := range cooks {
 		p, _ := Lookup(c.History.Meat)
@@ -363,10 +420,16 @@ func LearnAnimal(cooks []LearnInput) AnimalFactors {
 		if p.Stall && a.HadStall && a.StallRefMinutes > 0 {
 			ss += w * math.Log(a.StallRefMinutes/def.StallMinutes)
 			sw += w
+			cls += w * (a.StallClimbF - def.StallClimbF)
+			clw += w
 		}
 		if p.Stall && a.PostStallFactor > 0 {
 			ps += w * math.Log(a.PostStallFactor)
 			pw += w
+		}
+		if p.Stall && a.PostStallSlope != nil {
+			sls += w * *a.PostStallSlope
+			slw += w
 		}
 		if p.CarryoverC > 0 && a.CarryoverC > 0 {
 			cs += w * math.Log(a.CarryoverC/p.CarryoverC)
@@ -378,6 +441,8 @@ func LearnAnimal(cooks []LearnInput) AnimalFactors {
 	af.StallLog = ss / (n0 + sw)
 	af.GammaDelta = gs / (n0 + gw)
 	af.PostLog = ps / (n0 + pw)
+	af.PostSlope = sls / (n0 + slw)
+	af.ClimbDelta = cls / (n0 + clw)
 	af.CarryLog = cs / (n0 + cw)
 	if len(all) > 0 {
 		// Spritzing is a habit of yours more than a property of the cut.
@@ -399,6 +464,8 @@ func PriorFor(p Preset, af AnimalFactors) Params {
 	if p.Stall {
 		prm.StallMinutes *= math.Exp(af.StallLog)
 		prm.PostStallFactor = clamp(math.Exp(af.PostLog), 0.4, 2.5)
+		prm.StallClimbF = clamp(prm.StallClimbF+af.ClimbDelta, minStallClimbF, maxStallClimbF)
+		prm.PostStallSlope = clamp(af.PostSlope, minPostSlope, maxPostSlope)
 	}
 	if p.CarryoverC > 0 {
 		prm.CarryoverC = clamp(p.CarryoverC*math.Exp(af.CarryLog), minCarryoverC, maxCarryoverC)

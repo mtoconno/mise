@@ -162,8 +162,8 @@ function renderTiles() {
   const phase = $("phase");
   if (cook && e) {
     phase.hidden = false;
-    phase.textContent = PHASES[e.phase] || e.phase;
-    phase.className = "chip " + (e.phase === "stall" ? "stall" : e.phase === "done" || e.phase === "resting" ? "done" : "");
+    phase.textContent = e.check_probe ? "Check the probe" : PHASES[e.phase] || e.phase;
+    phase.className = "chip " + (e.check_probe ? "stall" : e.phase === "stall" ? "stall" : e.phase === "done" || e.phase === "resting" ? "done" : "");
     const pull = pullOf(e);
     if (e.phase === "resting") {
       // Off the heat: follow the carryover.
@@ -185,7 +185,9 @@ function renderTiles() {
       $("eta-line").textContent = pull != null
         ? `Pull at ${fmtTemp(pull)}${deg()} around ${fmtClock(e.eta)}`
         : `Done around ${fmtClock(e.eta)}`;
-      $("range-line").textContent = e.settling
+      $("range-line").textContent = e.check_probe
+        ? `No good core reading; going by the last one · elapsed ${fmtDur(s.elapsed_s)}`
+        : e.settling
         ? `Planned for now; live estimate once the meat warms up · elapsed ${fmtDur(s.elapsed_s)}`
         : `Likely ${fmtRange(e.eta_early, e.eta_late)} · elapsed ${fmtDur(s.elapsed_s)}`;
     }

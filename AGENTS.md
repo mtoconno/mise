@@ -61,6 +61,9 @@ Data flow: `source` → `telemetry.Reading` → `cook.Manager.Ingest` → store 
   `tauMods` divides the wrap (0.92) and the learned `PostStallFactor` out
   inside `fitTheta`, so the fitted k is baseline (unwrapped, pre-stall)
   heating. `disturbed()` drops fit pairs spanning a lid flag or pit dip.
+  After the stall γ no longer applies: τ follows `postTauScale`, linear around
+  the middle of the post-stall range with the learned `PostStallSlope` (0 =
+  constant, negative = speeds up; `measurePostSlope` in `learn.go`).
   After a detected stall end, `livePostStall` refits the post-stall factor
   from the readings since then (30-min half-life, shrunk to the learned one).
   `recentPit` (pit forecast without an Engine) skips `pitDips`: lid openings
@@ -71,6 +74,15 @@ Data flow: `source` → `telemetry.Reading` → `cook.Manager.Ingest` → store 
   `Steady` (applied by the manager, state in `Manager.shown/shownAt`) eases
   the shown finish time; `ModelRemainingS` stays raw. Calibration tests call
   `Run` directly, so they score the unsteadied estimate.
+  The core's climb during the stall (`Params.StallClimbF`, learned) is part of
+  the stall: heating resumes from onset + climb. With an Engine the pit
+  forecast is the set point plus `pitOffset`, how far off it the pit runs.
+- `exposed.go`: `Run` first drops core readings that can't be the meat's
+  (`notMeat`: probe pulled, slipped, or exposed as the meat shrinks). While
+  there is no good reading, `carryOn` counts down from the last one and sets
+  `Estimate.CheckProbe`; the cook is never marked done from such readings.
+  The manager also stores no core for a probe that reports `not_inserted`
+  mid-cook. `Analyze` drops the same readings.
 - `accuracy.go`: `ScoreCook` compares mise's and the probe's recorded
   predictions with the real finish, by phase. The web layer adds it to
   `/api/cooks` as `accuracy`. `learnCalibration` (called from `Learn`) turns

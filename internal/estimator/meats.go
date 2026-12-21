@@ -73,7 +73,7 @@ var presets = []Preset{
 	// Beef
 	{ID: "brisket", Animal: "beef", Name: "Whole packer brisket", TargetF: 203, PitF: 250, DefaultWeight: 12, KMinutes: 77, Alpha: 2.0 / 3, Stall: true, StallStartF: 150, StallEndF: 175, StallMinutes: 210, RefWeightLb: 12, CarryoverC: 0.04},
 	{ID: "brisket_flat", Animal: "beef", Name: "Brisket flat", TargetF: 200, PitF: 250, DefaultWeight: 6, KMinutes: 0, Alpha: 0.4, Stall: true, StallStartF: 150, StallEndF: 175, StallMinutes: 120, RefWeightLb: 6, calibHours: 8, CarryoverC: 0.035},
-	{ID: "beef_plate_ribs", Animal: "beef", Name: "Plate ribs (3-bone)", TargetF: 205, PitF: 275, DefaultWeight: 5, KMinutes: 200, Alpha: 0.4, Stall: true, StallStartF: 160, StallEndF: 182, StallMinutes: 90, RefWeightLb: 5, CarryoverC: 0.03},
+	{ID: "beef_plate_ribs", Animal: "beef", Name: "Plate ribs (3-bone)", TargetF: 205, PitF: 275, DefaultWeight: 5, KMinutes: 150, Alpha: 0.4, Stall: true, StallStartF: 160, StallEndF: 182, StallMinutes: 90, RefWeightLb: 5, CarryoverC: 0.03},
 	{ID: "beef_back_ribs", Animal: "beef", Name: "Back ribs", TargetF: 203, PitF: 250, DefaultWeight: 4, KMinutes: 0, Alpha: 0.25, Stall: true, StallStartF: 160, StallEndF: 180, StallMinutes: 45, RefWeightLb: 4, calibHours: 5.5, CarryoverC: 0.025},
 	{ID: "beef_chuck_short_ribs", Animal: "beef", Name: "Chuck short ribs", TargetF: 203, PitF: 275, DefaultWeight: 3.5, KMinutes: 0, Alpha: 0.4, Stall: true, StallStartF: 160, StallEndF: 180, StallMinutes: 60, RefWeightLb: 3.5, calibHours: 6.5, CarryoverC: 0.03},
 	{ID: "chuck_roast", Animal: "beef", Name: "Chuck roast", TargetF: 205, PitF: 250, DefaultWeight: 3, KMinutes: 109, Alpha: 2.0 / 3, Stall: true, StallStartF: 155, StallEndF: 178, StallMinutes: 90, RefWeightLb: 3, CarryoverC: 0.04},
@@ -170,6 +170,10 @@ type Params struct {
 	KLogSD       float64 `json:"k_log_sd"`
 	StallMinutes float64 `json:"stall_minutes"`
 	StallLogSD   float64 `json:"stall_log_sd"`
+	// StallClimbF is how many degrees the core still gains during the
+	// stall; learned from your cooks. 0 (older saved params) means the
+	// default.
+	StallClimbF float64 `json:"stall_climb_f,omitempty"`
 	// Gamma is how much heating slows per degree F as the meat warms
 	// (evaporative cooling grows with surface temperature).
 	Gamma float64 `json:"gamma"`
@@ -182,6 +186,10 @@ type Params struct {
 	// is over (the surface has dried; bark has formed). 1 = same as before
 	// the stall; learned from your cooks. 0 (older saved params) means 1.
 	PostStallFactor float64 `json:"post_stall_factor"`
+	// PostStallSlope is how that time constant changes per degree F as the
+	// core climbs from the stall to the target: 0 = constant, negative =
+	// heating picks up toward the end. Learned from your cooks.
+	PostStallSlope float64 `json:"post_stall_slope,omitempty"`
 	// CarryoverC is the learned carryover coefficient (see carryover.go);
 	// 0 means the preset's.
 	CarryoverC float64 `json:"carryover_c,omitempty"`
@@ -201,6 +209,14 @@ func (p Params) Calibration(phase string) float64 {
 	return 1
 }
 
+// StallClimb is StallClimbF with the unset value treated as the default.
+func (p Params) StallClimb() float64 {
+	if p.StallClimbF <= 0 {
+		return defaultStallClimbF
+	}
+	return p.StallClimbF
+}
+
 // PostStall is PostStallFactor with the unset value treated as 1.
 func (p Params) PostStall() float64 {
 	if p.PostStallFactor <= 0 {
@@ -213,6 +229,10 @@ func (p Params) PostStall() float64 {
 const (
 	defaultKLogSD     = 0.18
 	defaultStallLogSD = 0.40
+
+	defaultStallClimbF = 6.0
+	minStallClimbF     = 1.0
+	maxStallClimbF     = 20.0
 )
 
 // DefaultParams returns the un-learned parameters for a preset.
@@ -226,6 +246,7 @@ func DefaultParams(p Preset) Params {
 		KLogSD:        defaultKLogSD,
 		StallMinutes:  p.StallMinutes,
 		StallLogSD:    defaultStallLogSD,
+		StallClimbF:   defaultStallClimbF,
 		Gamma:         gamma,
 		SpritzMinutes: defaultSpritzMinutes,
 

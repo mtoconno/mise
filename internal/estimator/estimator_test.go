@@ -87,6 +87,8 @@ func TestPlanIsRealistic(t *testing.T) {
 		{"brisket", 12, 225, 13, 21}, // 1.1-1.75 h/lb
 		{"pork_shoulder", 8, 250, 9, 15},
 		{"pork_spare_ribs", 3, 250, 4, 7.5},
+		{"beef_plate_ribs", 5, 250, 7, 10}, // 6-10 h at 250-275F
+		{"beef_plate_ribs", 5, 275, 6, 8},
 		{"whole_chicken", 5, 275, 2, 4},
 		{"tri_tip", 2.5, 225, 1.2, 2.8},
 	}
