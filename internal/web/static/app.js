@@ -45,10 +45,8 @@ function pullOf(e) { return e && e.pull_f && e.carryover_f >= 0.5 ? e.pull_f : n
 function fmtDur(sec) {
   if (sec == null || !isFinite(sec)) return "--";
   sec = Math.max(0, Math.round(sec));
-  const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
-  if (h === 0) return `${m}m`;
-  if (m === 60) return `${h + 1}h 0m`;
-  return `${h}h ${m}m`;
+  const mins = Math.round(sec / 60), h = Math.floor(mins / 60);
+  return h ? `${h}h ${mins % 60}m` : `${mins}m`;
 }
 // Days ("tomorrow", "Sat") are judged against the server's clock, which is
 // the clock the readings carry (the simulator's runs fast).
@@ -245,6 +243,12 @@ function renderSide() {
     const sns = cook.probe_serial.split(",");
     fact(f, sns.length > 1 ? "Probes" : "Probe", sns.map(probeLabel).join(", "));
   }
+  const usual = usualThickness(cook.meat);
+  $("c-thick-row").hidden = !usual;
+  if (usual && document.activeElement !== $("c-thick")) {
+    $("c-thick").placeholder = `usually ${usual}`;
+    $("c-thick").value = cook.thickness_in || "";
+  }
   setCarrySwitch(!!cook.carryover);
   renderCarryover(cook, s.estimate);
   $("btn-wrap").disabled = !!cook.wrapped_at;
@@ -272,6 +276,13 @@ function renderSide() {
   if (e.calibration) {
     const pct = Math.round((e.calibration - 1) * 100);
     fact(m, "Self-correction", `${pct > 0 ? "+" : ""}${pct}% (learned from past cooks)`);
+  }
+  const cm = s.correction;
+  if (cm) {
+    const pct = Math.round(((e.correction || 1) - 1) * 100);
+    fact(m, "Correction model", cm.on ? `On, ${pct > 0 ? "+" : ""}${pct}% now`
+      : cm.n_cooks < cm.need ? `Learning, ${cm.n_cooks} of ${cm.need} cooks`
+        : `Learning, no better yet (${cm.n_cooks} cooks)`);
   }
   fact(m, "Heating rate now", `${e.rate_f_per_hour >= 0 ? "+" : ""}${(ui.unit === "C" ? e.rate_f_per_hour * 5 / 9 : e.rate_f_per_hour).toFixed(1)}${deg()}/h`);
   if (e.stall_temp_f) {
@@ -797,6 +808,7 @@ function drawCharts() {
     drawPending = false;
     drawTempChart();
     drawFanChart();
+    if (hover) showHover(); // the crosshair was redrawn with the chart
     if ($("data-table").closest("details").open) drawTable();
   });
 }
@@ -808,12 +820,17 @@ function nearest(pts, t) {
   return Math.abs(pts[lo]._t - t) < Math.abs(pts[hi]._t - t) ? pts[lo] : pts[hi];
 }
 
+let hover = null; // where the pointer is over a chart: {chart, x, y}
 function onHover(ev) {
+  hover = { chart: ev.currentTarget, x: ev.clientX, y: ev.clientY };
+  showHover();
+}
+function showHover() {
   const tc = charts.temp;
   const tip = $("tooltip");
   if (!tc) return;
-  const rect = ev.currentTarget.getBoundingClientRect();
-  const x = ev.clientX - rect.left;
+  const rect = hover.chart.getBoundingClientRect();
+  const x = hover.x - rect.left;
   const t = tc.t0 + (x - tc.pad.l) / (tc.W - tc.pad.l - tc.pad.r) * (tc.t1 - tc.t0);
   if (t < tc.pts[0]._t - 60e3 || t > tc.pts[tc.pts.length - 1]._t + 60e3) { hideHover(); return; }
   const p = nearest(tc.pts, t);
@@ -871,10 +888,10 @@ function onHover(ev) {
   const card = $("chart").closest(".card").getBoundingClientRect();
   // Keep the tooltip inside the card: flip left of / above the cursor near
   // the right or bottom edge.
-  let left = ev.clientX - card.left + 14;
-  if (left + tip.offsetWidth > card.width - 8) left = ev.clientX - card.left - tip.offsetWidth - 14;
-  let top = ev.clientY - card.top + 14;
-  if (top + tip.offsetHeight > card.height - 8) top = ev.clientY - card.top - tip.offsetHeight - 14;
+  let left = hover.x - card.left + 14;
+  if (left + tip.offsetWidth > card.width - 8) left = hover.x - card.left - tip.offsetWidth - 14;
+  let top = hover.y - card.top + 14;
+  if (top + tip.offsetHeight > card.height - 8) top = hover.y - card.top - tip.offsetHeight - 14;
   tip.style.left = Math.max(8, left) + "px";
   tip.style.top = Math.max(8, top) + "px";
 }
@@ -910,6 +927,7 @@ async function loadHistory() {
       : !c.target_reached_at ? "Not finished"
       : c.source === "sim" ? "Simulated"
       : c.skip_learning ? "Imported" // view and compare only
+      : !c.analysis ? "Not learned" // too little usable data
       : c.source === "import" ? "Imported, learned"
       : "Learned";
     const del = el("button", { class: "btn btn-ghost", type: "button", "aria-label": "Delete cook" }, "Delete");
@@ -918,7 +936,7 @@ async function loadHistory() {
       if (!confirm(`Delete "${c.name}" and its data? The model will retrain without it.`)) return;
       try {
         await api("DELETE", `/api/cooks/${c.id}`);
-        await Promise.all([loadHistory(), loadMeats()]);
+        await loadHistory();
       } catch (err) { alert("Couldn't delete the cook: " + err.message); }
     });
     const tdDel = el("td"); tdDel.append(del);
@@ -950,11 +968,8 @@ async function loadHistory() {
 
 async function loadMeats() {
   ui.meats = await api("GET", "/api/meats");
-  const sel = $("f-meat");
-  if (!sel.options.length) {
-    sel.replaceChildren(...ui.meats.map((m) => el("option", { value: m.id }, m.name)));
-    applyMeatDefaults();
-  }
+  $("f-meat").replaceChildren(...ui.meats.map((m) => el("option", { value: m.id }, m.name)));
+  applyMeatDefaults();
 }
 
 async function viewPast(id) {
@@ -981,10 +996,20 @@ $("back-live").addEventListener("click", () => {
 // ---------------------------------------------------------------------------
 // Start form
 
+// How thick a cut usually is, for the cuts where measuring it helps the
+// estimate; undefined for the rest.
+function usualThickness(id) {
+  const m = ui.meats.find((x) => x.id === id);
+  return m && m.thickness_in;
+}
+
 function applyMeatDefaults() {
   const m = ui.meats.find((x) => x.id === $("f-meat").value);
   if (!m) return;
   $("f-weight").value = m.default_weight_lb;
+  $("f-thick-row").hidden = !m.thickness_in;
+  $("f-thick").value = "";
+  $("f-thick").placeholder = m.thickness_in ? `usually ${m.thickness_in}` : "";
   $("f-target").value = Math.round(toUnit(m.target_f));
   $("f-pit").value = Math.round(toUnit(m.pit_f));
   updatePlan();
@@ -1116,6 +1141,7 @@ function formRequest() {
   return {
     meat: $("f-meat").value,
     weight_lb: parseFloat($("f-weight").value),
+    thickness_in: parseFloat($("f-thick").value) || 0,
     target_f: fromUnit(parseFloat($("f-target").value)),
     pit_f: fromUnit(parseFloat($("f-pit").value)),
     name: $("f-name").value,
@@ -1145,7 +1171,7 @@ function updatePlan() {
 }
 
 $("f-meat").addEventListener("change", applyMeatDefaults);
-for (const id of ["f-weight", "f-target", "f-pit"]) $(id).addEventListener("input", updatePlan);
+for (const id of ["f-weight", "f-thick", "f-target", "f-pit"]) $(id).addEventListener("input", updatePlan);
 
 $("start-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -1157,6 +1183,18 @@ $("start-form").addEventListener("submit", async (ev) => {
     await refresh();
   } catch (err) {
     $("start-err").textContent = err.message;
+  }
+});
+
+$("c-thick").addEventListener("change", async () => {
+  const cook = ui.state && ui.state.cook;
+  if (!cook) return;
+  try {
+    await api("PATCH", `/api/cooks/${cook.id}`, { thickness_in: parseFloat($("c-thick").value) || 0 });
+    await refresh();
+  } catch (err) {
+    $("c-thick").value = cook.thickness_in || "";
+    alert(err.message);
   }
 });
 
@@ -1203,7 +1241,7 @@ $("btn-discard").addEventListener("click", async () => {
 });
 async function afterFinish() {
   ui.series = [];
-  await Promise.all([refresh(), loadHistory(), loadMeats()]);
+  await Promise.all([refresh(), loadHistory()]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1239,20 +1277,34 @@ async function refresh() {
   renderTiles(); renderSide(); drawCharts();
 }
 
+// What the charts take from the live state, apart from the readings: they
+// are redrawn when this changes, not on every update (one a second).
+function chartKey(s) {
+  const min = (t) => (t ? Math.round(new Date(t).getTime() / 60e3) : null);
+  const c = s.cook, e = s.estimate, d = s.combustion;
+  return JSON.stringify([s.connected, s.spritzes,
+    c && [c.id, c.target_f],
+    e && [e.phase, min(e.eta), min(e.eta_early), min(e.eta_late), pullOf(e), e.stall_started_at, e.stall_ended_at],
+    d && min(d.eta)]);
+}
+
 let es = null;
 let reconnectTimer = null;
+let hadCook = null; // the last cook heard of (0: none), kept across reconnects
+let drawnKey = "";
 function connect() {
   if (es) es.close();
   es = new EventSource("/api/events");
-  let hadCook = null;
   es.addEventListener("state", (ev) => {
     const s = JSON.parse(ev.data);
     const cookId = s.cook ? s.cook.id : 0;
-    if (hadCook !== null && hadCook !== cookId) { refresh(); loadHistory(); loadMeats(); }
+    if (hadCook !== null && hadCook !== cookId) { refresh(); loadHistory(); }
     hadCook = cookId;
     ui.state = s;
     renderTiles(); renderSide();
-    if (!ui.past) drawCharts();
+    const key = chartKey(s);
+    if (!ui.past && key !== drawnKey) drawCharts();
+    drawnKey = key;
   });
   es.addEventListener("point", (ev) => {
     const p = JSON.parse(ev.data);
@@ -1265,11 +1317,13 @@ function connect() {
       const cut = Date.now() - 3 * 3600e3;
       while (ui.series.length && new Date(ui.series[0].t).getTime() < cut && ui.state && ui.state.source !== "sim") ui.series.shift();
     }
+    if (!ui.past) drawCharts();
   });
   es.addEventListener("prediction", (ev) => {
     const p = JSON.parse(ev.data);
     const last = ui.preds[ui.preds.length - 1];
     if (!last || new Date(p.t).getTime() > new Date(last.t).getTime()) ui.preds.push(p);
+    if (!ui.past) drawCharts();
   });
   es.onerror = () => {
     $("conn").className = "pill pill-off";
@@ -1285,9 +1339,17 @@ function connect() {
   es.onopen = () => refresh().catch(() => {});
 }
 
+// A phone or laptop that was asleep may hold a connection that is dead or far
+// behind: start a new one, which reloads everything.
+let hiddenAt = 0;
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) hiddenAt = Date.now();
+  else if (hiddenAt && Date.now() - hiddenAt > 30e3) connect();
+});
+
 for (const id of ["chart", "fan-chart"]) {
   $(id).addEventListener("pointermove", onHover);
-  $(id).addEventListener("pointerleave", hideHover);
+  $(id).addEventListener("pointerleave", () => { hover = null; hideHover(); });
 }
 $("data-table").closest("details").addEventListener("toggle", drawTable);
 new ResizeObserver(() => drawCharts()).observe($("chart"));

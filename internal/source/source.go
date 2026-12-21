@@ -16,10 +16,11 @@ type Source interface {
 
 // CookInfo is what a cook-aware source learns about a new cook.
 type CookInfo struct {
-	Meat     string
-	WeightLb float64
-	TargetF  float64
-	PitF     float64
+	Meat        string
+	WeightLb    float64
+	ThicknessIn float64 // 0: not measured
+	TargetF     float64
+	PitF        float64
 	// Carryover: the cook comes off at the pull temperature, not the target.
 	Carryover bool
 	// Set when an in-progress cook is resumed after a restart.

@@ -189,7 +189,6 @@ form { display: grid; gap: 10px; }
 label { display: grid; gap: 4px; font-size: 13px; color: var(--text-secondary); }
 input, select { font: inherit; font-size: 14px; color: var(--text-primary); background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; width: 100%; }
 input:focus, select:focus, .btn:focus-visible { outline: 2px solid var(--series-meat); outline-offset: 1px; }
-.row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .row3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .btn { font: inherit; font-size: 14px; font-weight: 600; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--btn-border); background: var(--btn-bg); color: var(--text-primary); box-shadow: var(--btn-shadow); cursor: pointer; }
 .btn:hover:not(:disabled) { background: var(--btn-bg-hover); border-color: var(--text-secondary); }
@@ -226,6 +225,7 @@ input:focus, select:focus, .btn:focus-visible { outline: 2px solid var(--series-
 .lk-spritz { display: inline-block; width: 8px; height: 8px; border-radius: 50%; border: 2px solid var(--text-secondary); background: var(--surface-1); vertical-align: -1px; }
 .chart .spritz-mark { fill: var(--surface-1); stroke: var(--text-secondary); stroke-width: 2; }
 .chart .spritz-stem { stroke: var(--text-secondary); stroke-width: 1; stroke-dasharray: 2 3; opacity: .6; }
+.thick-row { grid-template-columns: 1fr 110px; align-items: center; margin-top: 10px; }
 .undo { font-size: 13px; margin: 10px 0 0; color: var(--text-secondary); }
 .link { font: inherit; background: none; border: 0; padding: 0 2px; color: var(--accent); cursor: pointer; text-decoration: underline; }
 /* iOS-style switch (Carryover card) and the panel it opens. */

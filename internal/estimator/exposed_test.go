@@ -98,7 +98,7 @@ func TestRealHeatingIsNeverFlagged(t *testing.T) {
 	check := func(name string, c CookHistory) {
 		p, _ := Lookup(c.Meat)
 		bins := trimWarmup(toBins(c.Samples, p.PitF))
-		for i, x := range notMeat(bins, tauFor(p, p.KMinutes, c.WeightLb)) {
+		for i, x := range notMeat(bins, tauFor(p, p.KMinutes, c.WeightLb, 0)) {
 			if x {
 				t.Errorf("%s: %.0fF after %.0f min flagged (before: %.0fF)", name, bins[i].core, bins[i].t.Sub(c.StartedAt).Minutes(), bins[i-1].core)
 				return

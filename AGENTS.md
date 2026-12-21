@@ -83,6 +83,20 @@ Data flow: `source` → `telemetry.Reading` → `cook.Manager.Ingest` → store 
   `Estimate.CheckProbe`; the cook is never marked done from such readings.
   The manager also stores no core for a probe that reports `not_inserted`
   mid-cook. `Analyze` drops the same readings.
+- Thickness (`Profile.ThicknessIn`, column `thickness_in`, 0 = not measured) is
+  used only for cuts whose preset sets `ThicknessIn` (steak, both ribeyes,
+  salmon). The user decided against it for roasts, ribs and poultry: simulated
+  cooks gained next to nothing. `ThicknessFactor` scales τ, and `kFor` divides
+  it back out of what is learned. Bone-in is a separate cut, not a field.
+- `correct.go`: the correction model, a ridge regression over every cut
+  (`TrainCorrection`) on replays of the latest cooks, each with parameters
+  learned from the others (`ParamsFrom`). It is applied after `Calib`, before
+  `settle`, and only when `Correction.On`: at least 12 cooks, and a clear win
+  in leave-one-cook-out scoring. Keep that gate: forced on, it made some
+  simulated histories worse. Change the features or their scaling and
+  `CorrectionVersion` must go up. Never feed it the Combustion prediction.
+  Stored in `correction_model`; retrained after every finish, delete or
+  thickness edit, by `mise retrain`, and at startup when none is saved.
 - `accuracy.go`: `ScoreCook` compares mise's and the probe's recorded
   predictions with the real finish, by phase. The web layer adds it to
   `/api/cooks` as `accuracy`. `learnCalibration` (called from `Learn`) turns
@@ -164,6 +178,14 @@ Durations in `Params` and `Estimate` are minutes unless the field name ends in
   `cook.ErrConflict` with `errors.Is`); a missing cook is `store.ErrNotFound`.
   `web.fail` maps these to 400 / 409 / 404, anything else to 500. JSON lists
   are `[]`, never `null`.
+- **Bluetooth**: `BLE.Run` never gives up. `enable` retries, and `watchScan`
+  restarts a scan that has heard nothing for a minute (macOS scans die silently
+  when Bluetooth goes off and on). Stop or start the scan only while holding
+  `scanMu`. `ble_test.go` drives it with a fake adapter.
+- **Event stream**: a client too slow for a `point` or `prediction` is cut off,
+  and the browser reconnects and reloads. The page redraws its charts on new
+  data or when `chartKey` changes, not on every `state`: add anything new the
+  charts take from the state to `chartKey`.
 - **Shutdown**: `serve` cancels its workers and waits for them before the
   database closes; `web.Server.Close` ends `/api/events` streams. Keep new
   goroutines on that `WaitGroup`.

@@ -91,9 +91,6 @@ func FromGauge(g *combustion.Gauge) *Gauge {
 // CtoF converts Celsius to Fahrenheit.
 func CtoF(c float64) float64 { return c*9/5 + 32 }
 
-// FtoC converts Fahrenheit to Celsius.
-func FtoC(f float64) float64 { return (f - 32) * 5 / 9 }
-
 var modeNames = map[combustion.ProbeMode]string{
 	combustion.ModeNormal:      "normal",
 	combustion.ModeInstantRead: "instant_read",

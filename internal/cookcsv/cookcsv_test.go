@@ -14,7 +14,7 @@ func sampleCook() (*store.Cook, []store.Reading, []store.Prediction, []time.Time
 	start := time.Date(2026, 6, 1, 10, 0, 0, 123e6, loc)
 	reached, wrapped := start.Add(30*time.Minute), start.Add(20*time.Minute)
 	plan := 7200.0
-	c := &store.Cook{ID: 7, Name: "Saturday, \"big\" brisket", Meat: "brisket", WeightLb: 12.5, TargetF: 203, PitF: 250,
+	c := &store.Cook{ID: 7, Name: "Saturday, \"big\" brisket", Meat: "brisket", WeightLb: 12.5, ThicknessIn: 1.75, TargetF: 203, PitF: 250,
 		ProbeSerial: "SERIAL01,SERIAL02", Source: "ble", Status: store.StatusCompleted, Notes: "windy\nsecond line",
 		StartedAt: start, WrappedAt: &wrapped, TargetReachedAt: &reached, InitialEstimateS: &plan, Carryover: true}
 	f := func(v float64) *float64 { return &v }
@@ -51,7 +51,7 @@ func TestRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := got.Cook
-	if g.Name != c.Name || g.Meat != c.Meat || g.WeightLb != c.WeightLb || g.TargetF != c.TargetF || g.PitF != c.PitF ||
+	if g.Name != c.Name || g.Meat != c.Meat || g.WeightLb != c.WeightLb || g.ThicknessIn != c.ThicknessIn || g.TargetF != c.TargetF || g.PitF != c.PitF ||
 		g.Notes != c.Notes || !g.Carryover || g.Source != "ble" || g.Status != store.StatusCompleted {
 		t.Errorf("cook %+v", g)
 	}

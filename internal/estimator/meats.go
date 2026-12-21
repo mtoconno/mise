@@ -6,7 +6,8 @@
 //     of heating): dT/dt = (Tpit - T) / tau. The time constant tau grows with
 //     the thickness of the cut squared; for a roughly compact roast thickness
 //     scales with weight^(1/3), so tau = k * weight^alpha with alpha ~ 2/3
-//     (flat cuts like ribs and fillets use a smaller alpha). Collagen-heavy
+//     (flat cuts like ribs and fillets use a smaller alpha). A measured
+//     thickness, when given, adjusts that (ThicknessFactor). Collagen-heavy
 //     cuts also "stall" around 150-170F as surface evaporation balances the
 //     heat input; the stall length is modelled from the weight, the pit
 //     temperature, and whether the meat is wrapped.
@@ -40,6 +41,12 @@ type Preset struct {
 	TargetF       float64 `json:"target_f"`
 	PitF          float64 `json:"pit_f"` // suggested pit temperature
 	DefaultWeight float64 `json:"default_weight_lb"`
+	// ThicknessIn is how thick the cut usually is, bone not counted, for cuts
+	// where a measured thickness improves the estimate (see ThicknessFactor):
+	// steaks and fish, whose weight says little about it. 0 for the rest: the
+	// weight of a roast already gives its size away, and simulated cooks came
+	// out no better with a measurement.
+	ThicknessIn float64 `json:"thickness_in,omitempty"`
 	// KMinutes is the default heating time-constant coefficient:
 	// tau(minutes) = KMinutes * (weight_lb ^ Alpha).
 	KMinutes float64 `json:"k_minutes"`
@@ -78,7 +85,9 @@ var presets = []Preset{
 	{ID: "beef_chuck_short_ribs", Animal: "beef", Name: "Chuck short ribs", TargetF: 203, PitF: 275, DefaultWeight: 3.5, KMinutes: 0, Alpha: 0.4, Stall: true, StallStartF: 160, StallEndF: 180, StallMinutes: 60, RefWeightLb: 3.5, calibHours: 6.5, CarryoverC: 0.03},
 	{ID: "chuck_roast", Animal: "beef", Name: "Chuck roast", TargetF: 205, PitF: 250, DefaultWeight: 3, KMinutes: 109, Alpha: 2.0 / 3, Stall: true, StallStartF: 155, StallEndF: 178, StallMinutes: 90, RefWeightLb: 3, CarryoverC: 0.04},
 	{ID: "tri_tip", Animal: "beef", Name: "Tri-tip", TargetF: 135, PitF: 225, DefaultWeight: 2.5, KMinutes: 91, Alpha: 2.0 / 3, RefWeightLb: 2.5, CarryoverC: 0.035},
-	{ID: "steak", Animal: "beef", Name: "Steak (thick-cut)", TargetF: 130, PitF: 250, DefaultWeight: 1.5, KMinutes: 0, Alpha: 0, RefWeightLb: 1.5, calibHours: 0.9, CarryoverC: 0.025},
+	{ID: "steak", Animal: "beef", Name: "Steak (thick-cut)", TargetF: 130, PitF: 250, DefaultWeight: 1.5, ThicknessIn: 1.75, KMinutes: 0, Alpha: 0, RefWeightLb: 1.5, calibHours: 0.9, CarryoverC: 0.025},
+	{ID: "ribeye", Animal: "beef", Name: "Ribeye (boneless)", TargetF: 130, PitF: 250, DefaultWeight: 1.25, ThicknessIn: 1.5, KMinutes: 0, Alpha: 0, RefWeightLb: 1.25, calibHours: 0.75, CarryoverC: 0.025},
+	{ID: "ribeye_bone_in", Animal: "beef", Name: "Ribeye (bone-in)", TargetF: 130, PitF: 250, DefaultWeight: 1.75, ThicknessIn: 1.75, KMinutes: 0, Alpha: 0, RefWeightLb: 1.75, calibHours: 0.95, CarryoverC: 0.025},
 	{ID: "prime_rib", Animal: "beef", Name: "Prime rib", TargetF: 135, PitF: 225, DefaultWeight: 8, KMinutes: 117, Alpha: 2.0 / 3, RefWeightLb: 8, CarryoverC: 0.045},
 	// Pork
 	{ID: "pork_shoulder", Animal: "pork", Name: "Shoulder / butt", TargetF: 203, PitF: 250, DefaultWeight: 8, KMinutes: 95, Alpha: 2.0 / 3, Stall: true, StallStartF: 150, StallEndF: 175, StallMinutes: 180, RefWeightLb: 8, CarryoverC: 0.04},
@@ -98,7 +107,7 @@ var presets = []Preset{
 	{ID: "lamb_shoulder", Animal: "lamb", Name: "Shoulder", TargetF: 195, PitF: 250, DefaultWeight: 5, KMinutes: 98, Alpha: 2.0 / 3, Stall: true, StallStartF: 155, StallEndF: 175, StallMinutes: 120, RefWeightLb: 5, CarryoverC: 0.04},
 	{ID: "lamb_leg", Animal: "lamb", Name: "Leg (bone-in)", TargetF: 140, PitF: 250, DefaultWeight: 7, KMinutes: 0, Alpha: 2.0 / 3, RefWeightLb: 7, calibHours: 4, CarryoverC: 0.045},
 	// Fish
-	{ID: "salmon", Animal: "fish", Name: "Salmon (side)", TargetF: 140, PitF: 225, DefaultWeight: 2, KMinutes: 89, Alpha: 0.3, RefWeightLb: 2, CarryoverC: 0.025},
+	{ID: "salmon", Animal: "fish", Name: "Salmon (side)", TargetF: 140, PitF: 225, DefaultWeight: 2, ThicknessIn: 1.25, KMinutes: 89, Alpha: 0.3, RefWeightLb: 2, CarryoverC: 0.025},
 	// Other
 	{ID: "other", Animal: "other", Name: "Other", TargetF: 195, PitF: 250, DefaultWeight: 5, KMinutes: 92, Alpha: 2.0 / 3, Stall: true, StallStartF: 150, StallEndF: 175, StallMinutes: 120, RefWeightLb: 5, CarryoverC: 0.04},
 }
@@ -162,6 +171,33 @@ func Lookup(id string) (Preset, bool) {
 		return presetByID["other"], false
 	}
 	return p, true
+}
+
+// How strongly heating time grows with thickness. Heat soaking through the
+// meat alone would make it the square, but in a smoker the slow step is the
+// air warming the surface, and that part grows only in proportion.
+// Simulated steaks and fillets up to 2.5 in thick came out at 1.16 to 1.26.
+const thicknessPower = 1.2
+
+// Limits on a measured thickness, inches: the range steaks and fillets come in.
+const (
+	MinThicknessIn = 0.5
+	MaxThicknessIn = 2.5
+)
+
+// ThicknessFactor is how much slower (above 1) or faster a piece heats than
+// its weight alone suggests, from how its measured thickness compares with
+// what is usual for the cut at that weight. 1 when it wasn't measured, or for
+// a cut that doesn't use it.
+func (p Preset) ThicknessFactor(weight, thick float64) float64 {
+	if thick <= 0 || p.ThicknessIn <= 0 {
+		return 1
+	}
+	if weight <= 0 {
+		weight = p.DefaultWeight
+	}
+	usual := p.ThicknessIn * math.Pow(math.Max(weight, 0.5)/p.DefaultWeight, p.Alpha/2)
+	return clamp(math.Pow(thick/usual, thicknessPower), 0.2, 3)
 }
 
 // Params are the (possibly learned) model parameters for one meat type.

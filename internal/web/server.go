@@ -61,7 +61,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/series", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.M.Series()) })
 	mux.HandleFunc("GET /api/predictions", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.M.Predictions()) })
 	mux.HandleFunc("GET /api/events", s.events)
-	mux.HandleFunc("GET /api/meats", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.M.Meats()) })
+	mux.HandleFunc("GET /api/meats", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, estimator.Presets()) })
 	mux.HandleFunc("POST /api/plan", s.plan)
 
 	mux.HandleFunc("POST /api/cooks", s.startCook)
@@ -158,7 +158,10 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-s.closing:
 			return
-		case msg := <-ch:
+		case msg, ok := <-ch:
+			if !ok {
+				return // too far behind: the browser reconnects and reloads
+			}
 			if _, err := w.Write(msg); err != nil {
 				return
 			}
@@ -309,15 +312,12 @@ func (s *Server) patchCook(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	var req struct {
-		Name  *string `json:"name"`
-		Notes *string `json:"notes"`
-	}
+	var req cook.CookEdit
 	if err := decode(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	c, err := s.M.UpdateCookInfo(r.Context(), id, req.Name, req.Notes)
+	c, err := s.M.UpdateCookInfo(r.Context(), id, req)
 	if err != nil {
 		fail(w, err)
 		return

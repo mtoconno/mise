@@ -31,7 +31,6 @@ func crc16CCITT(data []byte) uint16 {
 type NodeMessage struct {
 	Type       uint8 // with the response bit cleared
 	IsResponse bool
-	Success    bool
 	Payload    []byte
 }
 
@@ -96,9 +95,6 @@ func (s *NodeStream) Feed(chunk []byte) []NodeMessage {
 			Type:       typ & 0x7F,
 			IsResponse: isResp,
 			Payload:    append([]byte(nil), s.buf[hdr:total]...),
-		}
-		if isResp {
-			msg.Success = s.buf[13] == 1
 		}
 		out = append(out, msg)
 		s.buf = s.buf[total:]

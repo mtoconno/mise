@@ -93,6 +93,7 @@ func Read(r io.Reader) (*store.ImportedCook, error) {
 		return f
 	}
 	c.WeightLb = collect(fl("Weight (lb)"))
+	c.ThicknessIn = collect(fl("Thickness (in)")) // absent in older files
 	c.TargetF = collect(fl("Target (F)"))
 	c.PitF = collect(fl("Pit plan (F)"))
 	if plan := collect(fl("Plan at start (min)")); plan > 0 {
@@ -123,6 +124,9 @@ func Read(r io.Reader) (*store.ImportedCook, error) {
 	c.WrappedAt, c.TargetReachedAt, c.EndedAt = tm("Wrapped"), tm("Target reached"), tm("Ended")
 	if c.WeightLb <= 0 || c.TargetF <= 0 {
 		errs = append(errs, errors.New("the file is missing the weight or the target"))
+	}
+	if t := c.ThicknessIn; t != 0 && !(t >= estimator.MinThicknessIn && t <= estimator.MaxThicknessIn) {
+		errs = append(errs, fmt.Errorf("thickness must be between %g and %g in", estimator.MinThicknessIn, estimator.MaxThicknessIn))
 	}
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)

@@ -115,7 +115,7 @@ func (s *Sim) CookStarted(c CookInfo) {
 	// This particular cut heats 0.8x-1.25x as fast as the preset assumes and
 	// stalls 0.6x-1.6x as long.
 	k := p.KMinutes * math.Exp(s.rng.NormFloat64()*0.12)
-	s.tauTrue = k * math.Pow(math.Max(c.WeightLb, 0.5), p.Alpha)
+	s.tauTrue = k * math.Pow(math.Max(c.WeightLb, 0.5), p.Alpha) * p.ThicknessFactor(c.WeightLb, c.ThicknessIn)
 	mid := (p.StallStartF + p.StallEndF) / 2
 	pf := math.Max(0.4, math.Min(3, (250-mid)/math.Max(s.setF-mid, 1)))
 	s.stallLeft = p.StallMinutes * math.Exp(s.rng.NormFloat64()*0.25) * math.Sqrt(c.WeightLb/math.Max(p.RefWeightLb, 0.5)) * pf

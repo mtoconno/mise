@@ -117,7 +117,7 @@
           </label>
           <div class="row3">
             <label>Weight (lb)
-              <input id="f-weight" name="weight_lb" type="number" step="0.1" min="0.5" max="60" required>
+              <input id="f-weight" name="weight_lb" type="number" step="0.05" min="0.5" max="60" required>
             </label>
             <label title="Where the meat should end up. For steaks, poultry and roasts that's after resting: mise tells you when to pull it."><span>Target (<span class="u-deg">°F</span>)</span>
               <input id="f-target" name="target_f" type="number" step="1" required>
@@ -126,6 +126,9 @@
               <input id="f-pit" name="pit_f" type="number" step="1" required>
             </label>
           </div>
+          <label id="f-thick-row" title="Measure the thickest part, without the bone." hidden><span>Thickness (in) <span class="muted">(optional, thickest part)</span></span>
+            <input id="f-thick" name="thickness_in" type="number" step="0.05" min="0.5" max="2.5">
+          </label>
           <label><span>Name <span class="muted">(optional)</span></span>
             <input id="f-name" name="name" type="text" maxlength="80" placeholder="e.g. Saturday brisket">
           </label>
@@ -138,6 +141,9 @@
       <section class="card" id="cook-card" hidden aria-labelledby="cook-title">
         <h2 id="cook-title">Current cook</h2>
         <dl class="facts" id="cook-facts"></dl>
+        <label class="thick-row" id="c-thick-row" title="Measure the thickest part, without the bone." hidden>Thickness (in)
+          <input id="c-thick" type="number" step="0.05" min="0.5" max="2.5">
+        </label>
         <div class="actions" role="group" aria-label="During the cook">
           <button id="btn-spritz" class="btn" type="button">Add spritz</button>
           <button id="btn-wrap" class="btn" type="button">Mark wrapped</button>

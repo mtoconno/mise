@@ -128,7 +128,7 @@ func TestMarkWrappedAndUpdateCookInfoPreserveMemoryOnDBError(t *testing.T) {
 	}
 
 	newName := "Renamed"
-	if _, err := m.UpdateCookInfo(context.Background(), c.ID, &newName, nil); err == nil {
+	if _, err := m.UpdateCookInfo(context.Background(), c.ID, CookEdit{Name: &newName}); err == nil {
 		t.Fatal("expected UpdateCookInfo error when DB is closed")
 	}
 	if m.State().Cook.Name != "Original" {
@@ -595,5 +595,108 @@ func TestProbePulledMidCook(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestThicknessAndCorrection(t *testing.T) {
+	ctx := context.Background()
+	clk := &fakeClock{now: time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)}
+	m, st := newTestManager(t, clk)
+	if s := m.State(); s.Correction == nil || s.Correction.On || s.Correction.NCooks != 0 || s.Correction.Need == 0 {
+		t.Fatalf("correction with no cooks: %+v", s.Correction)
+	}
+
+	for _, r := range []StartRequest{
+		{Meat: "ribeye", WeightLb: 1.25, ThicknessIn: 0.25},
+		{Meat: "ribeye", WeightLb: 1.25, ThicknessIn: 3},
+		{Meat: "ribeye", WeightLb: 1.25, ThicknessIn: -1},
+		{Meat: "brisket", WeightLb: 12, ThicknessIn: 2}, // not used for brisket
+	} {
+		if _, err := m.Plan(r); err == nil {
+			t.Errorf("%s at %g in was accepted", r.Meat, r.ThicknessIn)
+		}
+	}
+
+	core := 40.0
+	feed := func(minutes int) {
+		for range minutes * 4 {
+			clk.Advance(15 * time.Second)
+			core += (250 - core) / 80 / 4
+			r := probe("AAAA0001", 1, core, 250)
+			r.Time = clk.Now()
+			m.Ingest(r)
+		}
+	}
+	feed(1)
+	c, err := m.StartCook(ctx, StartRequest{Meat: "ribeye", WeightLb: 1.25})
+	if err != nil {
+		t.Fatal(err)
+	}
+	feed(10)
+	before := m.State().Estimate.RemainingS
+	thick := 2.25
+	if _, err := m.UpdateCookInfo(ctx, c.ID, CookEdit{ThicknessIn: &thick}); err != nil {
+		t.Fatal(err)
+	}
+	if after := m.State().Estimate.RemainingS; after < before*1.2 {
+		t.Errorf("remaining %.0f s, then %.0f s once it was measured as a thick one", before, after)
+	}
+	if got, _ := st.GetCook(ctx, c.ID); got.ThicknessIn != 2.25 {
+		t.Errorf("saved thickness %g", got.ThicknessIn)
+	}
+
+	feed(60)
+	done, err := m.FinishCook(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.TargetReachedAt == nil || done.Analysis == nil {
+		t.Fatalf("cook not learned from: %+v", done)
+	}
+	if s := m.State(); s.Correction.NCooks != 1 {
+		t.Errorf("correction trained on %d cooks, want 1", s.Correction.NCooks)
+	}
+
+	// Correcting the thickness afterwards redoes what the cook taught: the
+	// same heating from a thinner steak means a slower one for its size.
+	thick = 1.5
+	fixed, err := m.UpdateCookInfo(ctx, c.ID, CookEdit{ThicknessIn: &thick})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fixed.Analysis.KMinutes < done.Analysis.KMinutes*1.3 || fixed.Name != done.Name {
+		t.Errorf("k %.0f, then %.0f after correcting the thickness", done.Analysis.KMinutes, fixed.Analysis.KMinutes)
+	}
+}
+
+func TestSlowClientIsCutOffRatherThanMissingPoints(t *testing.T) {
+	m, _ := newTestManager(t, nil)
+	slow, cancel := m.Subscribe()
+	defer cancel()
+	for range 100 {
+		m.publish("state", 1) // only the latest state matters: these may be dropped
+	}
+	n := len(slow)
+	for range n {
+		if _, ok := <-slow; !ok {
+			t.Fatal("cut off for missing a state")
+		}
+	}
+	for range 100 {
+		m.publish("point", 1)
+	}
+	got := 0
+	for range slow { // ends only because the channel was closed
+		got++
+	}
+	if got == 0 || got >= 100 {
+		t.Errorf("read %d points before being cut off", got)
+	}
+	m.publish("point", 1) // and it is gone, so this doesn't panic
+	fresh, cancel2 := m.Subscribe()
+	defer cancel2()
+	m.publish("point", 1)
+	if len(fresh) != 1 {
+		t.Error("a new subscriber heard nothing")
 	}
 }

@@ -62,6 +62,7 @@ type Manager struct {
 	shownAt    time.Time
 	params     map[string]estimator.Params
 	animals    map[string]estimator.AnimalFactors
+	correction *estimator.Correction
 	lastNotify time.Time
 
 	subMu sync.Mutex
@@ -178,6 +179,15 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 	if m.animals, err = m.st.AnimalFactors(ctx); err != nil {
 		return nil, err
 	}
+	if m.correction, err = m.st.Correction(ctx); err != nil {
+		return nil, err
+	}
+	if m.correction == nil || m.correction.Version != estimator.CorrectionVersion {
+		// None yet, or made by another version of mise: train it now.
+		if err := m.retrainCorrection(ctx); err != nil {
+			m.log.Error("train the correction model", "err", err)
+		}
+	}
 
 	c, err := m.st.ActiveCook(ctx)
 	switch {
@@ -212,7 +222,7 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 		}
 		m.log.Info("resumed active cook", "id", c.ID, "meat", c.Meat, "points", len(rs))
 		if cfg.CookAware != nil {
-			info := source.CookInfo{Meat: c.Meat, WeightLb: c.WeightLb, TargetF: c.TargetF, PitF: c.PitF, Carryover: c.Carryover, ResumeAt: c.StartedAt}
+			info := source.CookInfo{Meat: c.Meat, WeightLb: c.WeightLb, ThicknessIn: c.ThicknessIn, TargetF: c.TargetF, PitF: c.PitF, Carryover: c.Carryover, ResumeAt: c.StartedAt}
 			if n := len(rs); n > 0 {
 				info.ResumeAt = rs[n-1].T
 				if rs[n-1].CoreF != nil {
@@ -651,6 +661,8 @@ func (m *Manager) maybeEstimateLocked(now time.Time) {
 		Now:      now,
 		Params:   m.paramsFor(c.Meat),
 		Spritzes: append([]time.Time(nil), m.spritzes...),
+
+		Correction: m.correction,
 	}
 	cur := m.currentLocked(now)
 	if cur.SetpointF != nil {
@@ -749,7 +761,6 @@ type ProbeView struct {
 	SeenAgoS float64 `json:"seen_ago_s"`
 }
 
-// EngineView is the Engine as shown on the dashboard.
 // ProbeDetail is everything a probe reports, for the expanded Meat tile:
 // all eight sensors with their low, high and average since Since.
 type ProbeDetail struct {
@@ -775,6 +786,7 @@ type GaugeView struct {
 	Fresh bool `json:"fresh"`
 }
 
+// EngineView is the Engine as shown on the dashboard.
 type EngineView struct {
 	telemetry.Engine
 	SeenAgoS    float64  `json:"seen_ago_s"`
@@ -798,7 +810,14 @@ type State struct {
 	Estimate    *estimator.Estimate `json:"estimate,omitempty"`
 	Device      *DeviceView         `json:"combustion,omitempty"` // the probe's own prediction
 	Spritzes    []time.Time         `json:"spritzes"`
-	Params      *estimator.Params   `json:"params,omitempty"`
+	Correction  *CorrectionView     `json:"correction,omitempty"`
+}
+
+// CorrectionView is how the correction model is doing.
+type CorrectionView struct {
+	On     bool `json:"on"`
+	NCooks int  `json:"n_cooks"`
+	Need   int  `json:"need"`
 }
 
 // State returns the current snapshot.
@@ -807,6 +826,9 @@ func (m *Manager) State() State {
 	defer m.mu.Unlock()
 	now := m.now()
 	s := State{Now: now, Source: m.cfg.SourceName, Current: m.currentLocked(now), Probes: []ProbeOption{}, Spritzes: append([]time.Time{}, m.spritzes...)}
+	if c := m.correction; c != nil {
+		s.Correction = &CorrectionView{On: c.On, NCooks: c.NCooks, Need: c.Need}
+	}
 	if !m.lastReading.IsZero() {
 		t := m.lastReading
 		s.LastReading = &t
@@ -853,8 +875,6 @@ func (m *Manager) State() State {
 			s.Estimate = &e
 		}
 		s.Device = m.deviceLocked(now)
-		p := m.paramsFor(c.Meat)
-		s.Params = &p
 	}
 	return s
 }
@@ -875,7 +895,8 @@ func (m *Manager) Predictions() []store.Prediction {
 }
 
 // Subscribe registers for server-sent events. Call the returned function to
-// unsubscribe.
+// unsubscribe. The channel is closed if the client falls too far behind (see
+// publish): it should subscribe again and reload.
 func (m *Manager) Subscribe() (<-chan []byte, func()) {
 	ch := make(chan []byte, 32)
 	m.subMu.Lock()
@@ -899,7 +920,14 @@ func (m *Manager) publish(event string, v any) {
 	for ch := range m.subs {
 		select {
 		case ch <- msg:
-		default: // slow client; it will catch up on the next state
+		default: // a client that isn't keeping up (a sleeping phone)
+			// The next state replaces a missed one, but a missed point or
+			// prediction would leave a hole in the chart: cut the client
+			// off, so that it reconnects and loads the whole series.
+			if event != "state" {
+				delete(m.subs, ch)
+				close(ch)
+			}
 		}
 	}
 }
@@ -924,8 +952,10 @@ type StartRequest struct {
 	Name     string  `json:"name"`
 	Meat     string  `json:"meat"`
 	WeightLb float64 `json:"weight_lb"`
-	TargetF  float64 `json:"target_f"`
-	PitF     float64 `json:"pit_f"`
+	// ThicknessIn is the thickest part, bone not counted; 0 = not measured.
+	ThicknessIn float64 `json:"thickness_in"`
+	TargetF     float64 `json:"target_f"`
+	PitF        float64 `json:"pit_f"`
 	// ProbeSerials are the probes in the meat (several = different spots in
 	// the same cut; the coldest drives the estimate). Empty: every probe
 	// heard at the start. ProbeSerial is the older single-probe form.
@@ -936,6 +966,18 @@ type StartRequest struct {
 
 const maxProbes = 8 // a MeatNet network carries at most 8 probes
 
+// checkThickness accepts 0 (not measured) or, for a cut that uses it, a
+// plausible thickness.
+func checkThickness(p estimator.Preset, in float64) error {
+	if in != 0 && p.ThicknessIn == 0 {
+		return invalid("thickness isn't used for %s", strings.ToLower(p.Name))
+	}
+	if in == 0 || (in >= estimator.MinThicknessIn && in <= estimator.MaxThicknessIn) {
+		return nil
+	}
+	return invalid("thickness must be between %g and %g inches", estimator.MinThicknessIn, estimator.MaxThicknessIn)
+}
+
 func (r *StartRequest) normalise() (estimator.Preset, error) {
 	p, ok := estimator.Lookup(r.Meat)
 	if !ok {
@@ -943,6 +985,9 @@ func (r *StartRequest) normalise() (estimator.Preset, error) {
 	}
 	if r.WeightLb <= 0 || r.WeightLb > 60 {
 		return p, invalid("weight must be between 0 and 60 lb")
+	}
+	if err := checkThickness(p, r.ThicknessIn); err != nil {
+		return p, err
 	}
 	if r.TargetF == 0 {
 		r.TargetF = p.TargetF
@@ -999,7 +1044,7 @@ func (m *Manager) Plan(r StartRequest) (estimator.Estimate, error) {
 	start := 0.0
 	prm := m.paramsFor(r.Meat)
 	m.mu.Unlock()
-	prof := estimator.Profile{Meat: r.Meat, WeightLb: r.WeightLb, TargetF: r.TargetF, PitF: r.PitF, StartedAt: now}
+	prof := estimator.Profile{Meat: r.Meat, WeightLb: r.WeightLb, ThicknessIn: r.ThicknessIn, TargetF: r.TargetF, PitF: r.PitF, StartedAt: now}
 	return estimator.Plan(prof, prm, start, now), nil
 }
 
@@ -1022,9 +1067,9 @@ func (m *Manager) StartCook(ctx context.Context, r StartRequest) (*store.Cook, e
 		sort.Strings(r.ProbeSerials)
 	}
 	prm := m.paramsFor(r.Meat)
-	plan := estimator.Plan(estimator.Profile{Meat: r.Meat, WeightLb: r.WeightLb, TargetF: r.TargetF, PitF: r.PitF, StartedAt: now}, prm, 0, now)
+	plan := estimator.Plan(estimator.Profile{Meat: r.Meat, WeightLb: r.WeightLb, ThicknessIn: r.ThicknessIn, TargetF: r.TargetF, PitF: r.PitF, StartedAt: now}, prm, 0, now)
 	c := &store.Cook{
-		Name: r.Name, Meat: r.Meat, WeightLb: r.WeightLb, TargetF: r.TargetF, PitF: r.PitF,
+		Name: r.Name, Meat: r.Meat, WeightLb: r.WeightLb, ThicknessIn: r.ThicknessIn, TargetF: r.TargetF, PitF: r.PitF,
 		ProbeSerial: strings.Join(r.ProbeSerials, ","), Source: m.cfg.SourceName, Notes: r.Notes, StartedAt: now,
 		InitialEstimateS: f64(plan.RemainingS),
 	}
@@ -1045,7 +1090,7 @@ func (m *Manager) StartCook(ctx context.Context, r StartRequest) (*store.Cook, e
 	m.mu.Unlock()
 
 	if m.cfg.CookAware != nil {
-		m.cfg.CookAware.CookStarted(source.CookInfo{Meat: c.Meat, WeightLb: c.WeightLb, TargetF: c.TargetF, PitF: c.PitF, Carryover: c.Carryover})
+		m.cfg.CookAware.CookStarted(source.CookInfo{Meat: c.Meat, WeightLb: c.WeightLb, ThicknessIn: c.ThicknessIn, TargetF: c.TargetF, PitF: c.PitF, Carryover: c.Carryover})
 	}
 	m.log.Info("cook started", "id", c.ID, "meat", c.Meat, "weight", c.WeightLb, "plan", time.Duration(plan.RemainingS)*time.Second)
 	m.notify(true)
@@ -1178,11 +1223,7 @@ func (m *Manager) FinishCook(ctx context.Context, discard bool) (*store.Cook, er
 
 	var analysis *estimator.CookAnalysis
 	if !discard && snap.TargetReachedAt != nil {
-		if a, ok := estimator.Analyze(estimator.CookHistory{
-			Meat: snap.Meat, WeightLb: snap.WeightLb, TargetF: snap.TargetF, StartedAt: snap.StartedAt,
-			TargetReachedAt: *snap.TargetReachedAt, WrappedAt: snap.WrappedAt, Samples: store.Samples(series),
-			Spritzes: spritzes,
-		}); ok {
+		if a, ok := estimator.Analyze(history(&snap, series, spritzes, nil)); ok {
 			analysis = &a
 		}
 	}
@@ -1228,27 +1269,63 @@ func (m *Manager) FinishCook(ctx context.Context, discard bool) (*store.Cook, er
 // cut of it) is retrained.
 func (m *Manager) Retrain(ctx context.Context, meat string) error {
 	p, _ := estimator.Lookup(meat)
-	return m.retrainAnimal(ctx, p.Animal)
+	m.retrainMu.Lock()
+	defer m.retrainMu.Unlock()
+	if err := m.retrainAnimal(ctx, p.Animal); err != nil {
+		return err
+	}
+	return m.retrainCorrection(ctx)
 }
 
-func (m *Manager) learnInputs(ctx context.Context, cooks []store.Cook) ([]estimator.LearnInput, error) {
+// history is a finished cook as the estimator learns from it.
+func history(c *store.Cook, rs []store.Reading, spritzes []time.Time, preds []store.Prediction) estimator.CookHistory {
+	return estimator.CookHistory{
+		Meat: c.Meat, WeightLb: c.WeightLb, ThicknessIn: c.ThicknessIn, TargetF: c.TargetF, PitF: c.PitF,
+		Carryover: c.Carryover, StartedAt: c.StartedAt, TargetReachedAt: *c.TargetReachedAt, WrappedAt: c.WrappedAt,
+		Samples: store.Samples(rs), Spritzes: spritzes, Predictions: store.Records(preds),
+	}
+}
+
+// loadHistory reads a finished cook's readings, spritzes and predictions.
+func (m *Manager) loadHistory(ctx context.Context, c *store.Cook) (estimator.CookHistory, error) {
+	var none estimator.CookHistory
+	rs, err := m.st.Readings(ctx, c.ID)
+	if err != nil {
+		return none, err
+	}
+	sp, err := m.st.Events(ctx, c.ID, store.EventSpritz)
+	if err != nil {
+		return none, err
+	}
+	preds, err := m.st.Predictions(ctx, c.ID)
+	if err != nil {
+		return none, err
+	}
+	return history(c, rs, sp, preds), nil
+}
+
+// learnInputs pairs cooks with their analyses, redoing the ones an older
+// version made. Only withReadings do the histories carry the readings.
+func (m *Manager) learnInputs(ctx context.Context, cooks []store.Cook, withReadings bool) ([]estimator.LearnInput, error) {
 	var inputs []estimator.LearnInput
 	for i := range cooks {
 		c := &cooks[i]
-		if c.Analysis == nil || c.Analysis.Version < estimator.AnalysisVersion {
-			rs, err := m.st.Readings(ctx, c.ID)
+		stale := c.Analysis == nil || c.Analysis.Version < estimator.AnalysisVersion
+		var h estimator.CookHistory
+		if stale || withReadings {
+			var err error
+			if h, err = m.loadHistory(ctx, c); err != nil {
+				return nil, err
+			}
+		} else {
+			preds, err := m.st.Predictions(ctx, c.ID)
 			if err != nil {
 				return nil, err
 			}
-			sp, err := m.st.Events(ctx, c.ID, store.EventSpritz)
-			if err != nil {
-				return nil, err
-			}
-			a, ok := estimator.Analyze(estimator.CookHistory{
-				Meat: c.Meat, WeightLb: c.WeightLb, TargetF: c.TargetF, StartedAt: c.StartedAt,
-				TargetReachedAt: *c.TargetReachedAt, WrappedAt: c.WrappedAt, Samples: store.Samples(rs),
-				Spritzes: sp,
-			})
+			h = history(c, nil, nil, preds)
+		}
+		if stale {
+			a, ok := estimator.Analyze(h)
 			if !ok {
 				continue
 			}
@@ -1257,21 +1334,16 @@ func (m *Manager) learnInputs(ctx context.Context, cooks []store.Cook) ([]estima
 				return nil, err
 			}
 		}
-		preds, err := m.st.Predictions(ctx, c.ID)
-		if err != nil {
-			return nil, err
+		if !withReadings {
+			h.Samples = nil
 		}
-		h := estimator.CookHistory{Meat: c.Meat, WeightLb: c.WeightLb, TargetReachedAt: *c.TargetReachedAt,
-			Predictions: store.Records(preds)}
 		inputs = append(inputs, estimator.LearnInput{Analysis: *c.Analysis, History: h})
 	}
 	return inputs, nil
 }
 
+// retrainAnimal re-learns one meat type. The caller holds retrainMu.
 func (m *Manager) retrainAnimal(ctx context.Context, animal string) error {
-	m.retrainMu.Lock()
-	defer m.retrainMu.Unlock()
-
 	var cuts []string
 	for _, p := range estimator.Presets() {
 		if p.Animal == animal {
@@ -1282,31 +1354,21 @@ func (m *Manager) retrainAnimal(ctx context.Context, animal string) error {
 	if err != nil {
 		return err
 	}
-	inputs, err := m.learnInputs(ctx, cooks) // newest first
+	inputs, err := m.learnInputs(ctx, cooks, false) // newest first
 	if err != nil {
 		return err
 	}
 	// The shared factors (all cuts) are the prior for cuts with no cooks of
-	// their own. A cut that has cooks is learned from a prior built from the
-	// *other* cuts only, so its own cooks aren't counted twice.
+	// their own.
 	af := estimator.LearnAnimal(inputs)
 	learned := map[string]estimator.Params{}
 	var drop []string
 	for _, cut := range cuts {
-		var own, others []estimator.LearnInput
-		for _, in := range inputs {
-			if in.History.Meat == cut {
-				own = append(own, in)
-			} else {
-				others = append(others, in)
-			}
-		}
-		if len(own) == 0 {
+		if !slices.ContainsFunc(inputs, func(in estimator.LearnInput) bool { return in.History.Meat == cut }) {
 			drop = append(drop, cut)
 			continue
 		}
-		preset, _ := estimator.Lookup(cut)
-		learned[cut] = estimator.Learn(cut, own, estimator.PriorFor(preset, estimator.LearnAnimal(others)))
+		learned[cut] = estimator.ParamsFrom(cut, inputs)
 	}
 	if err := m.st.SaveModel(ctx, animal, af, learned, drop); err != nil {
 		return err
@@ -1327,14 +1389,42 @@ func (m *Manager) retrainAnimal(ctx context.Context, animal string) error {
 	return nil
 }
 
-// RetrainAll re-learns every meat type.
+// retrainCorrection retrains the correction model on the latest cooks of
+// every cut. The caller holds retrainMu.
+func (m *Manager) retrainCorrection(ctx context.Context) error {
+	cooks, err := m.st.LearnableCooksIn(ctx, estimator.PresetIDs(), m.cfg.LearnFromSim)
+	if err != nil {
+		return err
+	}
+	if len(cooks) > estimator.MaxCorrectionCooks {
+		cooks = cooks[:estimator.MaxCorrectionCooks]
+	}
+	inputs, err := m.learnInputs(ctx, cooks, true)
+	if err != nil {
+		return err
+	}
+	c := estimator.TrainCorrection(inputs)
+	if err := m.st.SaveCorrection(ctx, c); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.correction = &c
+	m.mu.Unlock()
+	m.log.Info("correction model trained", "cooks", c.NCooks, "on", c.On,
+		"error_before_pct", math.Round(c.ErrBefore*10)/10, "error_after_pct", math.Round(c.ErrAfter*10)/10)
+	return nil
+}
+
+// RetrainAll re-learns every meat type and the correction model.
 func (m *Manager) RetrainAll(ctx context.Context) error {
+	m.retrainMu.Lock()
+	defer m.retrainMu.Unlock()
 	for _, a := range estimator.Animals {
 		if err := m.retrainAnimal(ctx, a); err != nil {
 			return err
 		}
 	}
-	return nil
+	return m.retrainCorrection(ctx)
 }
 
 // DeleteCook removes a past cook and retrains its meat type.
@@ -1352,8 +1442,57 @@ func (m *Manager) DeleteCook(ctx context.Context, id int64) error {
 	return m.Retrain(ctx, c.Meat)
 }
 
-// UpdateCookInfo edits a cook's name and notes.
-func (m *Manager) UpdateCookInfo(ctx context.Context, id int64, name, notes *string) (*store.Cook, error) {
+// CookEdit is a change to a cook's details; nil fields stay as they are.
+type CookEdit struct {
+	Name        *string  `json:"name"`
+	Notes       *string  `json:"notes"`
+	ThicknessIn *float64 `json:"thickness_in"` // 0: not measured
+}
+
+// UpdateCookInfo edits a cook. A new thickness re-estimates a cook in
+// progress, and for a finished one redoes what was learned from it.
+func (m *Manager) UpdateCookInfo(ctx context.Context, id int64, ed CookEdit) (*store.Cook, error) {
+	c, relearn, err := m.editCook(ctx, id, ed)
+	if err != nil {
+		return nil, err
+	}
+	if relearn {
+		return m.reanalyse(ctx, id)
+	}
+	if ed.ThicknessIn != nil {
+		m.notify(true)
+	}
+	return c, nil
+}
+
+// reanalyse redoes a finished cook's analysis and retrains.
+func (m *Manager) reanalyse(ctx context.Context, id int64) (*store.Cook, error) {
+	c, err := m.st.GetCook(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	h, err := m.loadHistory(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	if a, ok := estimator.Analyze(h); ok {
+		m.mu.Lock()
+		if c, err = m.st.GetCook(ctx, id); err == nil {
+			c.Analysis = &a
+			err = m.st.UpdateCook(ctx, c)
+		}
+		m.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return c, m.Retrain(ctx, c.Meat)
+}
+
+// editCook saves the edit, and says whether the cook has to be learned from
+// again.
+func (m *Manager) editCook(ctx context.Context, id int64, ed CookEdit) (_ *store.Cook, relearn bool, _ error) {
+	name, notes := ed.Name, ed.Notes
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var updated store.Cook
@@ -1363,48 +1502,40 @@ func (m *Manager) UpdateCookInfo(ctx context.Context, id int64, name, notes *str
 	} else {
 		c, err := m.st.GetCook(ctx, id)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		updated = *c
 	}
 	if name != nil {
 		n := strings.TrimSpace(*name)
 		if n == "" || utf8.RuneCountInString(n) > maxNameLen {
-			return nil, invalid("name must be 1 to %d characters", maxNameLen)
+			return nil, false, invalid("name must be 1 to %d characters", maxNameLen)
 		}
 		updated.Name = n
 	}
 	if notes != nil {
 		if utf8.RuneCountInString(*notes) > maxNotesLen {
-			return nil, invalid("notes must be at most %d characters", maxNotesLen)
+			return nil, false, invalid("notes must be at most %d characters", maxNotesLen)
 		}
 		updated.Notes = *notes
 	}
+	resized := ed.ThicknessIn != nil && *ed.ThicknessIn != updated.ThicknessIn
+	if resized {
+		p, _ := estimator.Lookup(updated.Meat)
+		if err := checkThickness(p, *ed.ThicknessIn); err != nil {
+			return nil, false, err
+		}
+		updated.ThicknessIn = *ed.ThicknessIn
+	}
 	if err := m.st.UpdateCook(ctx, &updated); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if isActive {
 		*m.active = updated
+		if resized {
+			m.lastEst, m.shownAt = time.Time{}, time.Time{} // re-estimate and show it at once
+			m.maybeEstimateLocked(m.now())
+		}
 	}
-	return &updated, nil
-}
-
-// MeatInfo describes a meat type with its current model.
-type MeatInfo struct {
-	estimator.Preset
-	Params  estimator.Params `json:"params"`
-	Learned bool             `json:"learned"`      // from this cut's own cooks
-	Shared  int              `json:"shared_cooks"` // cooks of this meat type informing it
-}
-
-// Meats lists the presets with their current (possibly learned) params.
-func (m *Manager) Meats() []MeatInfo {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var out []MeatInfo
-	for _, p := range estimator.Presets() {
-		lp, ok := m.params[p.ID]
-		out = append(out, MeatInfo{Preset: p, Params: m.paramsFor(p.ID), Learned: ok && lp.NCooks > 0, Shared: m.animals[p.Animal].NCooks})
-	}
-	return out
+	return &updated, resized && !isActive && updated.TargetReachedAt != nil, nil
 }
