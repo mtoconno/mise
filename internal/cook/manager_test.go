@@ -700,3 +700,99 @@ func TestSlowClientIsCutOffRatherThanMissingPoints(t *testing.T) {
 		t.Error("a new subscriber heard nothing")
 	}
 }
+
+// A snapshot that couldn't be saved isn't shown as if it had been, and is
+// tried again at the next estimate.
+func TestPredictionIsRetriedWhenTheSaveFails(t *testing.T) {
+	clk := &fakeClock{now: time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)}
+	m, st := newTestManager(t, clk)
+	if _, err := m.StartCook(context.Background(), StartRequest{Meat: "brisket", WeightLb: 12}); err != nil {
+		t.Fatal(err)
+	}
+	heat := func(minutes int) {
+		for i := 0; i < minutes*4; i++ {
+			clk.Advance(15 * time.Second)
+			m.Ingest(telemetry.Reading{Time: clk.Now(), Probe: &telemetry.Probe{Serial: "P1", CoreF: 60, SurfaceF: 90, AmbientF: 240}})
+			m.mu.Lock()
+			m.maybeEstimateLocked(clk.Now())
+			m.mu.Unlock()
+		}
+	}
+	heat(10)
+	before, last := len(m.Predictions()), m.lastPred
+	if before == 0 {
+		t.Fatal("no predictions recorded")
+	}
+	_ = st.Close()
+	heat(2)
+	if n := len(m.Predictions()); n != before || !m.lastPred.Equal(last) {
+		t.Errorf("failed save: %d predictions (had %d), last at %v (was %v)", n, before, m.lastPred, last)
+	}
+}
+
+// Once the cook has reached its target, a probe going into something else
+// isn't part of it.
+func TestProbeDoesNotJoinAFinishedCook(t *testing.T) {
+	clk := &fakeClock{now: time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)}
+	m, _ := newTestManager(t, clk)
+	probe := func(sn string, core float64) {
+		m.Ingest(telemetry.Reading{Time: clk.Now(), Probe: &telemetry.Probe{Serial: sn, CoreF: core, SurfaceF: core + 10, AmbientF: 240,
+			Prediction: &telemetry.Prediction{State: "warming"}}})
+	}
+	probe("P1", 200)
+	if _, err := m.StartCook(context.Background(), StartRequest{Meat: "brisket", WeightLb: 12, ProbeSerials: []string{"P1"}}); err != nil {
+		t.Fatal(err)
+	}
+	reached := clk.Now()
+	m.mu.Lock()
+	m.active.TargetReachedAt = &reached
+	m.mu.Unlock()
+	clk.Advance(time.Minute)
+	probe("P2", 40)
+	if got := m.State().Cook.ProbeSerial; got != "P1" {
+		t.Errorf("probes %q, want only P1", got)
+	}
+}
+
+// Lifting a roast off near the end (to wrap it, say) looks like the pull. When
+// it goes back on, the cook is running again and hasn't reached its target.
+func TestCookResumesWhenTheMeatGoesBackOn(t *testing.T) {
+	clk := &fakeClock{now: time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)}
+	m, st := newTestManager(t, clk)
+	ctx := context.Background()
+	c, err := m.StartCook(ctx, StartRequest{Meat: "whole_chicken", WeightLb: 5, TargetF: 165, PitF: 300})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetCarryover(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	core := 40.0
+	run := func(minutes, ambient, perMin float64) {
+		for i := 0.0; i < minutes*4; i++ {
+			clk.Advance(15 * time.Second)
+			core += perMin / 4
+			m.Ingest(telemetry.Reading{Time: clk.Now(), Probe: &telemetry.Probe{Serial: "P1", CoreF: core, SurfaceF: core + 20, AmbientF: ambient}})
+			m.mu.Lock()
+			m.maybeEstimateLocked(clk.Now())
+			m.mu.Unlock()
+		}
+	}
+	run(105, 290, 1) // to 145F
+	run(6, 90, 0.1)
+	if s := m.State(); s.Estimate.Phase != estimator.PhaseResting || s.Cook.TargetReachedAt == nil {
+		t.Fatalf("six minutes off the heat: phase %s, reached %v", s.Estimate.Phase, s.Cook.TargetReachedAt)
+	}
+	run(5, 290, 0.5)
+	saved, err := st.GetCook(ctx, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := m.State(); s.Estimate.Phase != estimator.PhaseHeating || s.Cook.TargetReachedAt != nil || saved.TargetReachedAt != nil {
+		t.Errorf("back on the heat: phase %s, reached %v (saved %v)", s.Estimate.Phase, s.Cook.TargetReachedAt, saved.TargetReachedAt)
+	}
+	run(25, 290, 1)
+	if s := m.State(); s.Estimate.Phase != estimator.PhaseDone || s.Cook.TargetReachedAt == nil || clk.Now().Sub(*s.Cook.TargetReachedAt) > 25*time.Minute {
+		t.Errorf("at the pull temperature: phase %s, reached %v", s.Estimate.Phase, s.Cook.TargetReachedAt)
+	}
+}

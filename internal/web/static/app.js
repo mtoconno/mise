@@ -3,20 +3,31 @@
 // ---------------------------------------------------------------------------
 // State
 
+// Settings kept in this browser. Reading them can fail (storage blocked, a
+// damaged value) and must never stop the page.
+function saved(key) {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+function savedJSON(key) {
+  try { return JSON.parse(saved(key)); } catch { return null; }
+}
+function save(key, value) {
+  try { localStorage.setItem(key, value); } catch { /* not remembered, that's all */ }
+}
+
 // Lines the user has switched off in the legend. The older Est. done
 // on/off setting carries over.
 function loadHidden() {
-  let keys = [];
-  try { keys = JSON.parse(localStorage.getItem("mise.hidden") || "[]"); } catch { keys = []; }
+  const keys = savedJSON("mise.hidden");
   const out = new Set(Array.isArray(keys) ? keys : []);
-  if (localStorage.getItem("mise.trend") === "0" && localStorage.getItem("mise.hidden") == null) out.add("trend");
+  if (saved("mise.trend") === "0" && saved("mise.hidden") == null) out.add("trend");
   return out;
 }
 function shown(series) { return !ui.hidden.has(series); }
 
 const ui = {
-  unit: localStorage.getItem("mise.unit") || "F",
-  probeDetail: localStorage.getItem("mise.probeDetail") === "1",
+  unit: saved("mise.unit") === "C" ? "C" : "F",
+  probeDetail: saved("mise.probeDetail") === "1",
   state: null,
   series: [],      // live series
   preds: [],       // live estimate history (one a minute)
@@ -411,13 +422,13 @@ const charts = {}; // id -> {xScale, yScale, pts, pad, w, h}
 
 // "Probe 2" from the probe's own ID, remembered after the probe goes quiet;
 // else the serial's tail.
-const probeIds = JSON.parse(localStorage.getItem("mise.probeIds") || "{}");
+const probeIds = { ...savedJSON("mise.probeIds") };
 function rememberProbeIds(probes) {
   let changed = false;
   for (const p of probes || []) {
     if (p.probe_id && probeIds[p.serial] !== p.probe_id) { probeIds[p.serial] = p.probe_id; changed = true; }
   }
-  if (changed) localStorage.setItem("mise.probeIds", JSON.stringify(probeIds));
+  if (changed) save("mise.probeIds", JSON.stringify(probeIds));
 }
 function probeLabel(serial) {
   const imported = /^probe-(\d+)$/.exec(serial); // stand-ins in imported cooks
@@ -497,6 +508,14 @@ function nearestPoint(pts, ts) {
   return bd <= 5 * 60e3 ? best : null;
 }
 
+// Where a finished carryover cook was taken off: its core reading when it
+// reached the pull temperature (null if that was as good as the target).
+function pastPull(cook, pts) {
+  if (!cook.carryover || !cook.target_reached_at) return null;
+  const p = nearestPoint(pts.filter((q) => q.core_f != null), new Date(cook.target_reached_at).getTime());
+  return p && p.core_f <= cook.target_f - 0.5 ? p.core_f : null;
+}
+
 function drawTempChart() {
   const host = $("chart");
   const W = host.clientWidth, H = host.clientHeight;
@@ -545,7 +564,7 @@ function drawTempChart() {
     }
     if (pts.some((p) => p["meat:plain"] != null)) meatKeys.push("meat:plain");
   }
-  const pullF = pullOf(est);
+  const pullF = ui.past ? pastPull(cook, pts) : pullOf(est);
   $("lk-pull-item").hidden = pullF == null;
   // Scale to the lines that are on, so hiding the pit zooms in on the meat.
   const rangeOf = (all) => {
@@ -1038,7 +1057,7 @@ const ordinal = (n) => n + (["th", "st", "nd", "rd"][n % 10 > 3 || Math.floor(n 
 // average of each since the cook started.
 function setProbeDetail(open) {
   ui.probeDetail = open;
-  localStorage.setItem("mise.probeDetail", open ? "1" : "0");
+  save("mise.probeDetail", open ? "1" : "0");
   $("btn-probe-detail").setAttribute("aria-expanded", String(open));
   $("btn-probe-detail").title = open ? "Hide sensors" : "Show every sensor";
   $("meat-tile").classList.toggle("is-open", open);
@@ -1255,13 +1274,14 @@ function setUnit(u, rerender = true) {
     if (Number.isFinite(v)) inF[id] = fromUnit(v); // in the old unit
   }
   ui.unit = u;
-  localStorage.setItem("mise.unit", u);
+  save("mise.unit", u);
   $("unit-f").classList.toggle("on", u === "F");
   $("unit-c").classList.toggle("on", u === "C");
   for (const n of document.querySelectorAll(".u-deg")) n.textContent = deg();
   for (const [id, f] of Object.entries(inF)) $(id).value = Math.round(toUnit(f));
   if (!rerender) return;
   renderTiles(); renderSide(); drawCharts(); loadHistory().catch(() => {});
+  if (ui.meats.length) updatePlan();
 }
 $("unit-f").addEventListener("click", () => setUnit("F"));
 $("unit-c").addEventListener("click", () => setUnit("C"));
@@ -1293,6 +1313,7 @@ let reconnectTimer = null;
 let hadCook = null; // the last cook heard of (0: none), kept across reconnects
 let drawnKey = "";
 function connect() {
+  clearTimeout(reconnectTimer);
   if (es) es.close();
   es = new EventSource("/api/events");
   es.addEventListener("state", (ev) => {
@@ -1330,7 +1351,6 @@ function connect() {
     if (es.readyState === EventSource.CLOSED) {
       // The browser gave up (e.g. the server returned an error): retry ourselves.
       $("conn-text").textContent = "Disconnected; retrying…";
-      clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(connect, 5000);
     } else {
       $("conn-text").textContent = "Reconnecting to server…";
@@ -1377,7 +1397,7 @@ for (const b of document.querySelectorAll(".legend .lg")) {
   b.addEventListener("click", () => {
     const k = b.dataset.series;
     if (ui.hidden.has(k)) ui.hidden.delete(k); else ui.hidden.add(k);
-    localStorage.setItem("mise.hidden", JSON.stringify([...ui.hidden]));
+    save("mise.hidden", JSON.stringify([...ui.hidden]));
     b.setAttribute("aria-pressed", String(shown(k)));
     hideHover();
     drawCharts();

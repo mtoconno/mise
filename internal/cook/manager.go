@@ -29,6 +29,9 @@ type Config struct {
 	CookAware    source.CookAware // optional
 	Clock        source.Clocked   // optional; defaults to wall time
 	LearnFromSim bool
+	// SkipTraining: New leaves a missing or outdated correction model alone,
+	// for a caller about to run RetrainAll, which trains it anyway.
+	SkipTraining bool
 	Log          *slog.Logger
 
 	PointInterval      time.Duration // how often a data point is recorded
@@ -58,8 +61,12 @@ type Manager struct {
 	estimate  *estimator.Estimate
 	// The finish time last shown, which the next estimate eases from
 	// (estimator.Steady); a zero shownAt shows the next one as it is.
-	shown      estimator.Estimate
-	shownAt    time.Time
+	shown   estimator.Estimate
+	shownAt time.Time
+	// The active cook's TargetReachedAt came from the meat being taken off the
+	// heat, so it is undone if the meat goes back on. Not kept over a restart.
+	reachedByPull bool
+
 	params     map[string]estimator.Params
 	animals    map[string]estimator.AnimalFactors
 	correction *estimator.Correction
@@ -182,7 +189,7 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 	if m.correction, err = m.st.Correction(ctx); err != nil {
 		return nil, err
 	}
-	if m.correction == nil || m.correction.Version != estimator.CorrectionVersion {
+	if !cfg.SkipTraining && (m.correction == nil || m.correction.Version != estimator.CorrectionVersion) {
 		// None yet, or made by another version of mise: train it now.
 		if err := m.retrainCorrection(ctx); err != nil {
 			m.log.Error("train the correction model", "err", err)
@@ -434,11 +441,15 @@ func cookSerials(c *store.Cook) []string {
 
 // joinCookLocked adds a probe to the active cook when it reports being in
 // meat but isn't one of the cook's probes yet: a second probe pushed into
-// the same cut after the cook started.
+// the same cut after the cook started. Not once the cook has reached its
+// target: by then it is more likely the next thing on the grill.
 func (m *Manager) joinCookLocked(lp *liveProbe) {
 	want := cookSerials(m.active)
 	pr := lp.P.Prediction
 	if len(want) == 0 || pr == nil || pr.State == "not_inserted" || slices.Contains(want, lp.P.Serial) {
+		return
+	}
+	if m.active.TargetReachedAt != nil {
 		return
 	}
 	if len(want) >= maxProbes {
@@ -675,6 +686,17 @@ func (m *Manager) maybeEstimateLocked(now time.Time) {
 	m.shown, m.shownAt = e, now
 	m.estimate = &e
 
+	if m.reachedByPull && c.Carryover && c.TargetReachedAt != nil && e.Phase != estimator.PhaseResting && !e.CheckProbe {
+		// It only looked like the pull: the meat is back on the heat.
+		updated := *c
+		updated.TargetReachedAt = nil
+		if err := m.st.UpdateCook(context.Background(), &updated); err != nil {
+			m.log.Error("update cook", "err", err)
+		} else {
+			c.TargetReachedAt, m.reachedByPull = nil, false
+			m.log.Info("back on the heat", "cook", c.ID)
+		}
+	}
 	finished := e.Phase == estimator.PhaseDone || e.Phase == estimator.PhaseResting
 	if finished && c.TargetReachedAt == nil {
 		t := now
@@ -687,11 +709,11 @@ func (m *Manager) maybeEstimateLocked(now time.Time) {
 			m.log.Error("update cook", "err", err)
 		} else {
 			c.TargetReachedAt = &t
+			m.reachedByPull = e.Phase == estimator.PhaseResting
 			m.log.Info("target reached", "cook", c.ID, "elapsed", now.Sub(c.StartedAt).Round(time.Minute))
 		}
 	}
 	if now.Sub(m.lastPred) >= m.cfg.PredictionInterval && !finished && !e.CheckProbe && cur.MeatF != nil {
-		m.lastPred = now
 		pr := store.Prediction{
 			T: now, CoreF: *cur.MeatF, Progress: e.Progress, Phase: e.Phase,
 			RemainingS: e.RemainingS, P10S: e.P10S, P90S: e.P90S,
@@ -706,8 +728,11 @@ func (m *Manager) maybeEstimateLocked(now time.Time) {
 			}
 		}
 		if err := m.st.AddPrediction(context.Background(), c.ID, pr); err != nil {
+			// Leave lastPred alone so the next estimate retries.
 			m.log.Error("store prediction", "err", err)
+			return
 		}
+		m.lastPred = now
 		m.preds = append(m.preds, pr)
 		m.publish("prediction", pr)
 	}
@@ -1075,6 +1100,9 @@ func (m *Manager) StartCook(ctx context.Context, r StartRequest) (*store.Cook, e
 	}
 	if err := m.st.CreateCook(ctx, c); err != nil {
 		m.mu.Unlock()
+		if errors.Is(err, store.ErrCookActive) { // started by another mise on this database
+			return nil, conflict("a cook is already in progress")
+		}
 		return nil, err
 	}
 	m.active = c
@@ -1085,7 +1113,7 @@ func (m *Manager) StartCook(ctx context.Context, r StartRequest) (*store.Cook, e
 	m.spritzes = nil
 	m.preds = nil
 	m.lastPoint, m.lastEst, m.lastPred = time.Time{}, time.Time{}, time.Time{}
-	m.shown, m.shownAt = estimator.Estimate{}, time.Time{}
+	m.shown, m.shownAt, m.reachedByPull = estimator.Estimate{}, time.Time{}, false
 	m.estimate = &plan
 	m.mu.Unlock()
 

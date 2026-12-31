@@ -30,7 +30,11 @@ const (
 	pullLookback = 10 * time.Minute
 	pullHold     = 4 * time.Minute
 	maxRest      = 90 * time.Minute
-	minPullGapF  = 20 // pit-core gap needed to measure C from a rest
+	// Back in the heat within backWithin of coming off, for backHold: it was
+	// lifted off to be wrapped, or the lid was left open. Not a pull.
+	backWithin  = 20 * time.Minute
+	backHold    = 2 * time.Minute
+	minPullGapF = 20 // pit-core gap needed to measure C from a rest
 )
 
 // Carry is the carryover coefficient to use for p: the learned one, else the
@@ -74,10 +78,13 @@ func (r restInfo) rise() float64 { return math.Max(r.peakF-r.coreAtPull, 0) }
 // detectRest finds the moment the meat came off the heat: the probe's
 // ambient sensor (the part outside the meat) falling well below where it
 // was and staying there. Only readings with the core at least minCoreF
-// count, so a lid opening early in the cook is never taken for a pull.
+// count, so a lid opening early in the cook is never taken for a pull. One
+// that goes back in the heat soon after was not a pull either, which only
+// shows once it is back: until then it counts as one.
 func detectRest(ss []Sample, minCoreF float64) (restInfo, bool) {
 	var r restInfo
-	for i, s := range ss {
+	for i := 0; i < len(ss); i++ {
+		s := ss[i]
 		if s.AmbientF <= 0 || s.CoreF < minCoreF {
 			continue
 		}
@@ -107,6 +114,10 @@ func detectRest(ss []Sample, minCoreF float64) (restInfo, bool) {
 		for k > 0 && ss[k-1].T.After(s.T.Add(-pullLookback)) && (ss[k-1].AmbientF <= 0 || ss[k-1].AmbientF < ref-5) {
 			k--
 		}
+		if b := backOnHeat(ss, i, ss[k].T, ref-pullDropF); b > 0 {
+			i = b - 1
+			continue
+		}
 		r.pulledAt, r.coreAtPull = ss[k].T, ss[k].CoreF
 		var pits []float64
 		for j := k - 1; j >= 0 && r.pulledAt.Sub(ss[j].T) <= 15*time.Minute; j-- {
@@ -132,6 +143,29 @@ func detectRest(ss []Sample, minCoreF float64) (restInfo, bool) {
 		return r, true
 	}
 	return r, false
+}
+
+// backOnHeat returns where, after ss[from], the ambient comes back above hotF
+// and stays there for backHold, if that is within backWithin of off (when the
+// meat came off); else 0.
+func backOnHeat(ss []Sample, from int, off time.Time, hotF float64) int {
+	back := 0
+	for j := from + 1; j < len(ss); j++ {
+		switch {
+		case ss[j].AmbientF <= 0:
+		case ss[j].AmbientF <= hotF:
+			back = 0
+		case back == 0:
+			if ss[j].T.Sub(off) > backWithin {
+				return 0
+			}
+			back = j
+		}
+		if back > 0 && ss[j].T.Sub(ss[back].T) >= backHold {
+			return back
+		}
+	}
+	return 0
 }
 
 // measuredCarryover is C as one rest showed it, or 0 when it can't tell.

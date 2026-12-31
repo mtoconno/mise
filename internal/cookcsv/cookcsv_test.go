@@ -96,14 +96,42 @@ func TestReadRejectsOtherFiles(t *testing.T) {
 	}
 	good := buf.String()
 	for name, in := range map[string]string{
-		"not an export":  "Combustion Inc. Probe Data\nApp: iOS\n",
-		"newer version":  strings.Replace(good, "Export version,1", "Export version,99", 1),
-		"unknown meat":   strings.Replace(good, "Meat,brisket", "Meat,dragon", 1),
-		"no readings":    good[:strings.Index(good, "time,")+len(strings.SplitN(good[strings.Index(good, "time,"):], "\n", 2)[0])+1],
-		"bad start time": strings.Replace(good, "Started,2026", "Started,yesterday-2026", 1),
+		"not an export":   "Combustion Inc. Probe Data\nApp: iOS\n",
+		"newer version":   strings.Replace(good, "Export version,1", "Export version,99", 1),
+		"unknown meat":    strings.Replace(good, "Meat,brisket", "Meat,dragon", 1),
+		"no readings":     good[:strings.Index(good, "time,")+len(strings.SplitN(good[strings.Index(good, "time,"):], "\n", 2)[0])+1],
+		"bad start time":  strings.Replace(good, "Started,2026", "Started,yesterday-2026", 1),
+		"weight NaN":      replaceField(good, "Weight (lb)", "NaN"),
+		"weight Inf":      replaceField(good, "Weight (lb)", "Inf"),
+		"target Inf":      replaceField(good, "Target (F)", "+Inf"),
+		"pit -Inf":        replaceField(good, "Pit plan (F)", "-Inf"),
+		"too many probes": replaceField(good, "Probes", "2000000000"),
+		"reading NaN":     "mise cook export\nMeat,brisket\nWeight (lb),12\nTarget (F),203\nStarted,2026-05-02T09:00:00Z\n\ntime,core_f\n2026-05-02T09:00:00Z,NaN\n",
+		"probe Inf":       "mise cook export\nMeat,brisket\nWeight (lb),12\nTarget (F),203\nStarted,2026-05-02T09:00:00Z\n\ntime,core_f,probe_1_core_f\n2026-05-02T09:00:00Z,40,Inf\n",
 	} {
 		if _, err := Read(strings.NewReader(in)); err == nil {
 			t.Errorf("%s: read without an error", name)
 		}
+	}
+}
+
+// replaceField sets one value in an export's header block.
+func replaceField(file, name, value string) string {
+	i := strings.Index(file, "\n"+name+",") + 1
+	end := i + strings.Index(file[i:], "\n")
+	return file[:i] + name + "," + value + file[end:]
+}
+
+// A probe with its own column belongs to the cook even if the header counts
+// fewer.
+func TestReadCountsProbeColumns(t *testing.T) {
+	in := "mise cook export\nMeat,brisket\nWeight (lb),12\nTarget (F),203\nStarted,2026-05-02T09:00:00Z\nProbes,1\n\n" +
+		"time,core_f,probe_1_core_f,probe_3_core_f\n2026-05-02T09:00:00Z,40,40,45\n"
+	got, err := Read(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Cook.ProbeSerial != "probe-1,probe-2,probe-3" || got.Readings[0].Probes["probe-3"] != 45 {
+		t.Errorf("probes %q, reading %v", got.Cook.ProbeSerial, got.Readings[0].Probes)
 	}
 }

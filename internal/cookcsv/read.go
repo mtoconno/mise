@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +17,20 @@ import (
 // ProbeSerial is the stand-in serial for probe n (1-based) of an imported
 // cook: exports leave the real serial numbers out.
 func ProbeSerial(n int) string { return fmt.Sprintf("probe-%d", n) }
+
+// maxProbes is more than any cook has (a MeatNet network carries 8): a file
+// that claims more is damaged.
+const maxProbes = 64
+
+// parseNum reads a number. ParseFloat also takes "NaN" and "Inf", which no
+// export contains and which can't be sent to the browser as JSON.
+func parseNum(v string) (float64, error) {
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, fmt.Errorf("%q is not a number", v)
+	}
+	return f, nil
+}
 
 // Read parses a file written by Write (this version or older). The cook it
 // returns has no ID, and its Source is the one in the file: the importer
@@ -79,9 +94,9 @@ func Read(r io.Reader) (*store.ImportedCook, error) {
 		if v == "" {
 			return 0, nil
 		}
-		f, err := strconv.ParseFloat(v, 64)
+		f, err := parseNum(v)
 		if err != nil {
-			return 0, fmt.Errorf("%s: %q is not a number", k, v)
+			return 0, fmt.Errorf("%s: %w", k, err)
 		}
 		return f, nil
 	}
@@ -135,11 +150,6 @@ func Read(r io.Reader) (*store.ImportedCook, error) {
 	if n, err := strconv.Atoi(get("Probes")); err == nil && n > 1 {
 		nProbes = n
 	}
-	serials := make([]string, nProbes)
-	for i := range serials {
-		serials[i] = ProbeSerial(i + 1)
-	}
-	c.ProbeSerial = strings.Join(serials, ",")
 
 	// The readings table.
 	idx := map[string]int{}
@@ -149,8 +159,17 @@ func Read(r io.Reader) (*store.ImportedCook, error) {
 		var n int
 		if _, err := fmt.Sscanf(name, "probe_%d_core_f", &n); err == nil && n > 0 {
 			probeCols[i] = ProbeSerial(n)
+			nProbes = max(nProbes, n) // in case the header counts fewer
 		}
 	}
+	if nProbes > maxProbes {
+		return nil, fmt.Errorf("the file claims %d probes", nProbes)
+	}
+	serials := make([]string, nProbes)
+	for i := range serials {
+		serials[i] = ProbeSerial(i + 1)
+	}
+	c.ProbeSerial = strings.Join(serials, ",")
 	out := &store.ImportedCook{Cook: c}
 	line := 0
 	for {
@@ -173,9 +192,9 @@ func Read(r io.Reader) (*store.ImportedCook, error) {
 			if v == "" {
 				return nil, nil
 			}
-			f, err := strconv.ParseFloat(v, 64)
+			f, err := parseNum(v)
 			if err != nil {
-				return nil, fmt.Errorf("reading %d, %s: %q is not a number", line, name, v)
+				return nil, fmt.Errorf("reading %d, %s: %w", line, name, err)
 			}
 			return &f, nil
 		}
@@ -194,9 +213,9 @@ func Read(r io.Reader) (*store.ImportedCook, error) {
 		}
 		for i, sn := range probeCols {
 			if i < len(rec) && strings.TrimSpace(rec[i]) != "" {
-				v, err := strconv.ParseFloat(strings.TrimSpace(rec[i]), 64)
+				v, err := parseNum(strings.TrimSpace(rec[i]))
 				if err != nil {
-					return nil, fmt.Errorf("reading %d, %s: %q is not a number", line, cols[i], rec[i])
+					return nil, fmt.Errorf("reading %d, %s: %w", line, cols[i], err)
 				}
 				if rd.Probes == nil {
 					rd.Probes = map[string]float64{}

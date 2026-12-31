@@ -264,3 +264,79 @@ func TestCarryoverScalesWithPitGap(t *testing.T) {
 		}
 	}
 }
+
+// Meat lifted off to be wrapped, or a lid left open, near the end of the cook
+// looks like a pull until the probe is back in the heat: then it wasn't one.
+func TestBackOnTheHeatIsNotAPull(t *testing.T) {
+	const pitF = 250.0
+	var ss []Sample
+	start := time.Date(2026, 5, 2, 9, 0, 0, 0, time.UTC)
+	core := 50.0
+	at := func(m float64) time.Time { return start.Add(time.Duration(m * float64(time.Minute))) }
+	add := func(m, amb float64) {
+		ss = append(ss, Sample{T: at(m), CoreF: core, PitF: pitF, AmbientF: amb})
+	}
+	m := 0.0
+	for ; core < 118; m += 0.5 {
+		add(m, pitF-12)
+		core += 0.5
+	}
+	off := m
+	for ; m < off+7; m += 0.5 { // seven minutes on the counter
+		add(m, 110)
+	}
+	if _, ok := detectRest(ss, 105); !ok {
+		t.Fatal("seven minutes off the heat should look like a pull at the time")
+	}
+	for ; m < off+20; m += 0.5 {
+		add(m, pitF-12)
+	}
+	if r, ok := detectRest(ss, 105); ok {
+		t.Errorf("back on the heat, still taken for a pull at %v", r.pulledAt.Sub(start))
+	}
+	// The real pull afterwards is still found.
+	pulled := m
+	for ; m < pulled+30; m += 0.5 {
+		add(m, 100)
+	}
+	r, ok := detectRest(ss, 105)
+	if !ok || r.pulledAt.Before(at(pulled-1)) || r.pulledAt.After(at(pulled+1)) {
+		t.Errorf("real pull: found %v at %v, want %v", ok, r.pulledAt.Sub(start), at(pulled).Sub(start))
+	}
+}
+
+// With no Engine or Gauge the pit is read from the probe, and drops when the
+// meat comes off. A fast cut must still be seen to rest, not be taken for a
+// probe that has slipped out.
+func TestRestWithoutAnEngine(t *testing.T) {
+	for _, tc := range []struct {
+		meat         string
+		target, pitF float64
+	}{{"ribeye", 130, 250}, {"steak", 130, 400}, {"chicken_thighs", 185, 325}, {"prime_rib", 135, 225}} {
+		const room = 75.0
+		p, _ := Lookup(tc.meat)
+		prm := DefaultParams(p)
+		now := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+		prof := Profile{Meat: p.ID, WeightLb: p.DefaultWeight, TargetF: tc.target, PitF: tc.pitF, StartedAt: now, Carryover: true}
+		tau := tauFor(p, p.KMinutes, prof.WeightLb, 0)
+		pull, _ := PullTemp(prm.Carry(p), tc.target, tc.pitF)
+		var ss []Sample
+		core := 40.0
+		add := func(air float64) {
+			ss = append(ss, Sample{T: now, CoreF: core, PitF: air, AmbientF: air})
+			now = now.Add(15 * time.Second)
+		}
+		for core < pull-1 {
+			add(tc.pitF - 10)
+			core += (tc.pitF - core) / tau / 4
+		}
+		for m := 0.0; m < 6; m += 0.25 {
+			core += 0.02
+			add(room + (tc.pitF-10-room)*math.Exp(-m/1.5))
+		}
+		e := Run(Input{Profile: prof, Samples: ss, Now: ss[len(ss)-1].T, Params: prm})
+		if e.Phase != PhaseResting || e.CheckProbe {
+			t.Errorf("%s six minutes off the heat: phase %s, check probe %v", tc.meat, e.Phase, e.CheckProbe)
+		}
+	}
+}

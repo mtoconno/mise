@@ -110,6 +110,9 @@ Data flow: `source` → `telemetry.Reading` → `cook.Manager.Ingest` → store 
   ETA, progress and `PhaseDone` all refer to the pull. `detectRest` finds the
   pull from the probe ambient (`Sample.AmbientF`) dropping and staying down;
   then `Run` returns `PhaseResting`. `Analyze` measures C from a peaked rest.
+  If the ambient recovers within 20 minutes (`backOnHeat`: lifted off to wrap,
+  lid left open) it was not the pull; the manager then clears the
+  `TargetReachedAt` it had set (`Manager.reachedByPull`).
 - `spritz.go`: spritz handling. Logged spritz dips are bridged with a straight
   line (`bridgeDips`) so they don't look like a stall or a wrap. The time a
   spritz costs is deliberately left in the fit and the learned params; a
@@ -138,7 +141,7 @@ any probe). `cook.Manager.inUseLocked` returns the cook's fresh, inserted
 probes, coldest first; the coldest drives the estimate and the stored
 `core_f`. Each reading keeps per-probe temps in `probes_json` when the cook
 has more than one probe. A probe that reports being in meat mid-cook joins
-the cook (`joinCookLocked`). Per-sensor low/high/average for the sensor
+the cook (`joinCookLocked`), until the cook reaches its target. Per-sensor low/high/average for the sensor
 panel live in `liveProbe.Stats`, reset at cook start (`State.Details`). Pit priority (`currentLocked`): Engine control temp, then the mean of live
 Gauges (`liveGaugesLocked`: fresh, sensor present, not overheating), then the
 mean probe ambient. Gauges are decoded in `combustion/gauge.go`. Keep the

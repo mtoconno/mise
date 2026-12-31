@@ -36,7 +36,7 @@ func retrain(ctx context.Context, args []string, out io.Writer, log *slog.Logger
 		return err
 	}
 	defer st.Close()
-	m, err := cook.New(ctx, cook.Config{Store: st, SourceName: "retrain", LearnFromSim: *learnSim, Log: log})
+	m, err := cook.New(ctx, cook.Config{Store: st, SourceName: "retrain", LearnFromSim: *learnSim, SkipTraining: true, Log: log})
 	if err != nil {
 		return err
 	}
