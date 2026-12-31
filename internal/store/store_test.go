@@ -2,12 +2,13 @@ package store
 
 import (
 	"context"
+	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/mtoconno/mise/internal/estimator"
-	"os"
 )
 
 func TestRoundTripAndReopen(t *testing.T) {
@@ -160,5 +161,33 @@ func TestPerProbeTemps(t *testing.T) {
 	}
 	if len(rs[1].Probes) != 1 || rs[1].Probes["A"] != 171 {
 		t.Errorf("a one-entry probe map should round-trip: %+v", rs[1].Probes)
+	}
+}
+
+// An imported cook's analysis is saved with it, and a second active cook is
+// refused with an error callers can recognise.
+func TestImportKeepsAnalysisAndOneActiveCook(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "mise.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	start := time.Now().Add(-10 * time.Hour)
+	ic := &ImportedCook{Cook: Cook{Meat: "brisket", WeightLb: 12, TargetF: 203, PitF: 250, StartedAt: start, Analysis: &estimator.CookAnalysis{KMinutes: 80}}}
+	if err := st.ImportCook(ctx, ic); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := st.GetCook(ctx, ic.Cook.ID); err != nil || c.Analysis == nil || c.Analysis.KMinutes != 80 {
+		t.Errorf("imported cook %+v, %v", c, err)
+	}
+	mk := func() error {
+		return st.CreateCook(ctx, &Cook{Meat: "brisket", WeightLb: 12, TargetF: 203, PitF: 250, StartedAt: time.Now()})
+	}
+	if err := mk(); err != nil {
+		t.Fatal(err)
+	}
+	if err := mk(); !errors.Is(err, ErrCookActive) {
+		t.Errorf("second active cook: %v", err)
 	}
 }

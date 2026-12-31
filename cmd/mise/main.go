@@ -184,10 +184,12 @@ func serve(ctx context.Context, log *slog.Logger, args []string) error {
 		}
 	}()
 	log.Info("dashboard listening", "addr", *addr, "url", "http://localhost"+portOf(*addr))
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	err = srv.ListenAndServe()
+	cancel()
+	<-shutdownDone // requests under way are finished before the database closes
+	if !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
-	<-shutdownDone
 	return nil
 }
 
@@ -255,7 +257,11 @@ func bridge(ctx context.Context, log *slog.Logger, args []string) error {
 
 	readings := make(chan telemetry.Reading, 1024)
 	b := &source.BLE{Connect: *bleConnect, Log: log}
+	var wg sync.WaitGroup
+	defer wg.Wait() // let the Bluetooth scan stop
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		if err := b.Run(ctx, readings); err != nil {
 			log.Error("bluetooth stopped", "err", err)
 		}

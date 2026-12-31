@@ -48,7 +48,10 @@ func notMeat(bins []bin, tau float64) []bool {
 		b, ref := bins[i], bins[good]
 		step := func(from bin) (rise, fall float64) {
 			dt := b.t.Sub(from.t).Minutes()
-			return math.Max(b.pit-from.core, 0) / tau * dt, maxFallF * dt
+			// The hotter of the two: a pit read from the probe itself drops
+			// as soon as the meat comes off.
+			pit := math.Max(b.pit, from.pit)
+			return math.Max(pit-from.core, 0) / tau * dt, maxFallF * dt
 		}
 		rise, fall := step(ref)
 		ok := b.core <= ref.core+jumpF+3*rise && b.core >= ref.core-jumpF-fall
@@ -124,7 +127,7 @@ func carryOn(in Input, exposed bool) Estimate {
 	in.Now = in.Samples[len(in.Samples)-1].T
 	e := runOn(in)
 	if e.Phase != PhaseDone && e.Phase != PhaseResting {
-		gone := now.Sub(in.Now).Seconds()
+		gone := math.Max(now.Sub(in.Now).Seconds(), 0) // 0 if the clock was set back
 		left := func(s float64) float64 { return math.Max(s-gone, 0.05*s) }
 		e.RemainingS, e.ModelRemainingS = left(e.RemainingS), left(e.ModelRemainingS)
 		e.P10S, e.P90S = left(e.P10S), left(e.P90S)

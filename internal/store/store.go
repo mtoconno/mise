@@ -25,6 +25,10 @@ var migrations embed.FS
 // ErrNotFound is returned when a row does not exist.
 var ErrNotFound = errors.New("not found")
 
+// ErrCookActive is returned by CreateCook when the database already has an
+// active cook.
+var ErrCookActive = errors.New("a cook is already active")
+
 // Store wraps the SQLite database.
 type Store struct {
 	db *sql.DB
@@ -215,7 +219,7 @@ func (s *Store) CreateCook(ctx context.Context, c *Cook) error {
 		c.Name, c.Meat, c.WeightLb, c.TargetF, c.PitF, c.ProbeSerial, c.Source, c.Notes, ms(c.StartedAt), c.InitialEstimateS, c.Carryover, c.ThicknessIn)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
-			return errors.New("a cook is already active")
+			return ErrCookActive
 		}
 		return err
 	}
@@ -254,16 +258,25 @@ func (s *Store) ListCooks(ctx context.Context, limit int) ([]Cook, error) {
 
 // UpdateCook writes the mutable fields of a cook.
 func (s *Store) UpdateCook(ctx context.Context, c *Cook) error {
-	var analysis any
-	if c.Analysis != nil {
-		b, _ := json.Marshal(c.Analysis)
-		analysis = string(b)
-	}
 	_, err := s.db.ExecContext(ctx, `UPDATE cooks SET name = ?, notes = ?, probe_serial = ?, status = ?,
 		wrapped_at = ?, target_reached_at = ?, ended_at = ?, analysis_json = ?, carryover = ?, thickness_in = ? WHERE id = ?`,
 		c.Name, c.Notes, c.ProbeSerial, c.Status, msPtr(c.WrappedAt), msPtr(c.TargetReachedAt),
-		msPtr(c.EndedAt), analysis, c.Carryover, c.ThicknessIn, c.ID)
+		msPtr(c.EndedAt), analysisJSON(c), c.Carryover, c.ThicknessIn, c.ID)
 	return err
+}
+
+// analysisJSON is the analysis as stored, NULL if there is none. One that
+// can't be encoded is left out too: it is made again from the readings, and
+// must not stop a cook from being finished.
+func analysisJSON(c *Cook) any {
+	if c.Analysis == nil {
+		return nil
+	}
+	b, err := json.Marshal(c.Analysis)
+	if err != nil {
+		return nil
+	}
+	return string(b)
 }
 
 // ImportedCook is a whole cook to add at once (see ImportCook).
@@ -290,10 +303,10 @@ func (s *Store) ImportCook(ctx context.Context, ic *ImportedCook) error {
 	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx, `INSERT INTO cooks
 		(name, meat, weight_lb, target_f, pit_f, probe_serial, source, status, notes, started_at,
-		 wrapped_at, target_reached_at, ended_at, initial_estimate_s, carryover, skip_learning, thickness_in)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 wrapped_at, target_reached_at, ended_at, initial_estimate_s, carryover, skip_learning, thickness_in, analysis_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.Name, c.Meat, c.WeightLb, c.TargetF, c.PitF, c.ProbeSerial, c.Source, c.Status, c.Notes, ms(c.StartedAt),
-		msPtr(c.WrappedAt), msPtr(c.TargetReachedAt), msPtr(c.EndedAt), c.InitialEstimateS, c.Carryover, c.SkipLearning, c.ThicknessIn)
+		msPtr(c.WrappedAt), msPtr(c.TargetReachedAt), msPtr(c.EndedAt), c.InitialEstimateS, c.Carryover, c.SkipLearning, c.ThicknessIn, analysisJSON(c))
 	if err != nil {
 		return err
 	}

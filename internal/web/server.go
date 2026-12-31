@@ -34,6 +34,7 @@ type Server struct {
 
 	closeOnce sync.Once
 	closing   chan struct{}
+	scores    sync.Map // finished cook id -> *estimator.Accuracy (see summariseScored)
 }
 
 // Close ends open event streams so http.Server.Shutdown doesn't wait on them.
@@ -212,19 +213,28 @@ type cookSummary struct {
 }
 
 // summariseScored is summarise plus the live-prediction scorecard, from the
-// cook's recorded predictions (preds may be nil: they are then loaded).
-func (s *Server) summariseScored(ctx context.Context, c store.Cook, preds []store.Prediction) (cookSummary, error) {
+// cook's recorded predictions. A finished cook's predictions don't change and
+// its id is never used again, so each is scored once and remembered.
+func (s *Server) summariseScored(ctx context.Context, c store.Cook) (cookSummary, error) {
 	cs := summarise(c)
 	if c.TargetReachedAt == nil {
 		return cs, nil
 	}
-	if preds == nil {
-		var err error
-		if preds, err = s.Store.Predictions(ctx, c.ID); err != nil {
-			return cs, err
+	finished := c.Status != store.StatusActive
+	if finished {
+		if a, ok := s.scores.Load(c.ID); ok {
+			cs.Accuracy = a.(*estimator.Accuracy)
+			return cs, nil
 		}
 	}
+	preds, err := s.Store.Predictions(ctx, c.ID)
+	if err != nil {
+		return cs, err
+	}
 	cs.Accuracy = estimator.ScoreCook(store.Records(preds), *c.TargetReachedAt)
+	if finished {
+		s.scores.Store(c.ID, cs.Accuracy)
+	}
 	return cs, nil
 }
 
@@ -249,7 +259,7 @@ func (s *Server) listCooks(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]cookSummary, 0, len(cooks))
 	for _, c := range cooks {
-		cs, err := s.summariseScored(r.Context(), c, nil)
+		cs, err := s.summariseScored(r.Context(), c)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
@@ -298,7 +308,7 @@ func (s *Server) getCook(w http.ResponseWriter, r *http.Request) {
 	if sp == nil {
 		sp = []time.Time{}
 	}
-	cs, err := s.summariseScored(r.Context(), *c, ps)
+	cs, err := s.summariseScored(r.Context(), *c)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return

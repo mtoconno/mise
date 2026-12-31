@@ -68,7 +68,7 @@ func importCooks(ctx context.Context, args []string, out io.Writer) error {
 	if learnable > 0 {
 		// Retrain here so the stored model is current; a dashboard that is
 		// already running keeps its own copy until it retrains.
-		m, err := cook.New(ctx, cook.Config{Store: st, SourceName: "import"})
+		m, err := cook.New(ctx, cook.Config{Store: st, SourceName: "import", SkipTraining: true})
 		if err != nil {
 			return err
 		}
@@ -131,11 +131,6 @@ func importFile(ctx context.Context, st *store.Store, path string, learn, force 
 	}
 	if err := st.ImportCook(ctx, ic); err != nil {
 		return nil, err
-	}
-	if c.Analysis != nil {
-		if err := st.UpdateCook(ctx, c); err != nil {
-			return nil, err
-		}
 	}
 	return c, nil
 }
