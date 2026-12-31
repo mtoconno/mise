@@ -27,6 +27,9 @@ Fast manual testing: `MISE_SOURCE=sim MISE_SIM_SPEED=600 MISE_DB=/tmp/x.db go ru
 Add `MISE_LEARN_FROM_SIM=true` when you want simulated cooks to train the model
 (they are excluded by default).
 
+Pushing a `v*` tag publishes a public release with `mise.exe`
+(`.github/workflows/release.yml`). Only do that when the user asks for a release.
+
 ## Layout
 
 | Path | Responsibility |

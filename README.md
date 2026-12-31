@@ -164,4 +164,12 @@ MISE_REPLAY_CSV=export.csv MISE_REPLAY_MEAT=beef_plate_ribs MISE_REPLAY_WEIGHT=4
   go test ./internal/estimator -run Replay -v   # replay a Combustion app CSV export through the estimator
 ```
 
+To publish a release, push a version tag from an up-to-date `main`. GitHub then runs the tests, builds `mise.exe` and attaches it to a new release (`.github/workflows/release.yml`):
+
+```sh
+git switch main && git pull
+git tag v0.1.0
+git push origin v0.1.0
+```
+
 Layout: `cmd/mise` (entry point and the `import`/`calibrate` commands), `internal/cookcsv` (the export file format), `internal/combustion` (BLE packet decoding), `internal/source` (Bluetooth and simulator), `internal/estimator` (model), `internal/cook` (live state, cook lifecycle, learning), `internal/store` (SQLite), `internal/web` (HTTP API and the embedded page).
