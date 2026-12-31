@@ -27,6 +27,18 @@ Open <http://localhost:8080>, pick the meat, weight and pit temperature, and pre
 
 On macOS the first `make run` asks for Bluetooth permission for your terminal app (System Settings → Privacy & Security → Bluetooth). If you see a "can't use Bluetooth yet" error, turn Bluetooth on or grant the permission. mise keeps trying, though macOS may ask you to reopen the terminal app after you grant it. If Bluetooth drops out during a cook, mise picks it up again within about a minute of it coming back.
 
+## Windows
+
+On Windows mise is one file, `mise.exe`, with nothing to install. There is no download yet: `make windows` builds it (on any computer with Go) as `bin/mise.exe`, to copy to the PC. It has not been tried on a real Windows PC yet.
+
+1. Put `mise.exe` in a folder of its own, such as `Documents\mise`. Your cooks are saved beside it, in a `data` folder.
+2. Turn on Bluetooth, and keep the PC within Bluetooth range of the thermometer.
+3. Double-click `mise.exe`. If Windows says it protected your PC, that is because the file isn't signed: click **More info**, then **Run anyway**.
+4. If Windows asks about network access, allow **private networks** to open the dashboard from your phone too. Otherwise click **Cancel**; mise still works on this PC.
+5. The dashboard opens in your browser. Leave the black mise window open while you cook, and close it when you're done.
+
+During a cook, mise keeps the PC from going to sleep by itself. Closing a laptop's lid still puts it to sleep, so leave it open and plugged in. If you close the browser page, double-click `mise.exe` again to bring it back.
+
 ## Where the data lives
 
 Everything is stored in one SQLite file, `data/mise.db`, in this folder. Nothing runs in the background: the file just sits on disk between cooks.

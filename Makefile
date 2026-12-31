@@ -1,4 +1,4 @@
-.PHONY: run sim build test retrain docker docker-up docker-down backup
+.PHONY: run sim build windows test retrain docker docker-up docker-down backup
 
 BIN := bin/mise
 
@@ -12,6 +12,10 @@ sim:
 
 build:
 	go build -o $(BIN) ./cmd/mise
+
+# The download for Windows users: one file, which they double-click.
+windows:
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/mise.exe ./cmd/mise
 
 test:
 	go vet ./...

@@ -3,6 +3,7 @@ module github.com/mtoconno/mise
 go 1.27.5
 
 require (
+	golang.org/x/sys v0.49.0
 	modernc.org/sqlite v1.64.0
 	tinygo.org/x/bluetooth v0.17.0
 )
@@ -24,7 +25,6 @@ require (
 	github.com/tinygo-org/cbgo v0.1.0 // indirect
 	github.com/tinygo-org/pio v0.3.0 // indirect
 	golang.org/x/exp v0.0.0-20260727155853-b88d891fe743 // indirect
-	golang.org/x/sys v0.49.0 // indirect
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect

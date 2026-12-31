@@ -175,13 +175,18 @@ func (b *BLE) stopScan() {
 		return
 	}
 	defer func() { b.scanDone = nil }()
-	// StopScan fails if Scan has not got going yet, so ask until it ends.
-	for range 100 {
-		_ = b.radio.StopScan()
+	// StopScan fails if Scan has not got going yet, so ask until it works.
+	// Then leave it a second: on Windows, asking again just as the scan ends
+	// can crash.
+	for giveUp := time.Now().Add(5 * time.Second); time.Now().Before(giveUp); {
+		wait := 50 * time.Millisecond
+		if b.radio.StopScan() == nil {
+			wait = time.Second
+		}
 		select {
 		case <-b.scanDone:
 			return
-		case <-time.After(50 * time.Millisecond):
+		case <-time.After(wait):
 		}
 	}
 	b.Log.Warn("ble: the scan did not stop")

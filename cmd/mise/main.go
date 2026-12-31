@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -67,6 +68,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if len(os.Args) == 1 && doubleClicked() {
+		keepRunningWhenClicked()
+		if err := runDesktop(ctx, log); err != nil {
+			fmt.Printf("\n%s\n", explain(err))
+			waitForEnter()
+			os.Exit(1)
+		}
+		return
+	}
+
 	cmd := "serve"
 	args := os.Args[1:]
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -75,7 +86,7 @@ func main() {
 	var err error
 	switch cmd {
 	case "serve":
-		err = serve(ctx, log, args)
+		err = serve(ctx, log, args, func() {})
 	case "bridge":
 		err = bridge(ctx, log, args)
 	case "health":
@@ -95,7 +106,9 @@ func main() {
 	}
 }
 
-func serve(ctx context.Context, log *slog.Logger, args []string) error {
+// serve runs the dashboard until ctx is done. It calls ready once the
+// dashboard can be opened.
+func serve(ctx context.Context, log *slog.Logger, args []string, ready func()) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", env("MISE_ADDR", ":8080"), "listen address (MISE_ADDR)")
 	dbPath := fs.String("db", env("MISE_DB", "data/mise.db"), "SQLite database file (MISE_DB)")
@@ -159,6 +172,8 @@ func serve(ctx context.Context, log *slog.Logger, args []string) error {
 	}
 	wg.Add(1)
 	go func() { defer wg.Done(); m.Run(ctx, readings) }()
+	wg.Add(1)
+	go func() { defer wg.Done(); keepAwake(ctx, m.Cooking) }()
 
 	ws := &web.Server{M: m, Store: st, IngestToken: os.Getenv("MISE_INGEST_TOKEN"), Log: log}
 	handler := ws.Handler()
@@ -183,8 +198,12 @@ func serve(ctx context.Context, log *slog.Logger, args []string) error {
 			log.Warn("shutdown", "err", err)
 		}
 	}()
-	log.Info("dashboard listening", "addr", *addr, "url", "http://localhost"+portOf(*addr))
-	err = srv.ListenAndServe()
+	ln, err := net.Listen("tcp", *addr)
+	if err == nil {
+		log.Info("dashboard listening", "addr", *addr, "url", "http://localhost"+portOf(*addr))
+		go ready()
+		err = srv.Serve(ln)
+	}
 	cancel()
 	<-shutdownDone // requests under way are finished before the database closes
 	if !errors.Is(err, http.ErrServerClosed) {
@@ -228,8 +247,9 @@ func health() error {
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16))
+	if resp.StatusCode != http.StatusOK || string(body) != "ok" { // or another program has the port
 		return fmt.Errorf("health: %s", resp.Status)
 	}
 	return nil
