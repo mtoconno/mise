@@ -162,18 +162,14 @@ func serve(ctx context.Context, log *slog.Logger, args []string, ready func()) e
 
 	readings := make(chan telemetry.Reading, 256)
 	if s != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if err := s.Run(ctx, readings); err != nil && ctx.Err() == nil {
 				log.Error("source stopped", "source", s.Name(), "err", err)
 			}
-		}()
+		})
 	}
-	wg.Add(1)
-	go func() { defer wg.Done(); m.Run(ctx, readings) }()
-	wg.Add(1)
-	go func() { defer wg.Done(); keepAwake(ctx, m.Cooking) }()
+	wg.Go(func() { m.Run(ctx, readings) })
+	wg.Go(func() { keepAwake(ctx, m.Cooking) }) // stops a Windows PC sleeping mid-cook; does nothing elsewhere
 
 	ws := &web.Server{M: m, Store: st, IngestToken: os.Getenv("MISE_INGEST_TOKEN"), Log: log}
 	handler := ws.Handler()
