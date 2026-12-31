@@ -18,6 +18,7 @@ make test        # go vet ./... && go test ./...   (run before finishing any cha
 make sim         # run with simulated devices at 60x -> http://localhost:8080
 make run         # run against real devices over Bluetooth (needs BLE hardware)
 make build       # bin/mise
+make windows     # bin/mise.exe, for people who double-click it
 make docker      # image (distroless, CGO_ENABLED=0, MISE_SOURCE=none)
 gofmt -l .       # must print nothing
 ```
@@ -25,6 +26,9 @@ gofmt -l .       # must print nothing
 Fast manual testing: `MISE_SOURCE=sim MISE_SIM_SPEED=600 MISE_DB=/tmp/x.db go run ./cmd/mise`.
 Add `MISE_LEARN_FROM_SIM=true` when you want simulated cooks to train the model
 (they are excluded by default).
+
+Pushing a `v*` tag publishes a public release with `mise.exe`
+(`.github/workflows/release.yml`). Only do that when the user asks for a release.
 
 ## Layout
 
@@ -34,6 +38,7 @@ Add `MISE_LEARN_FROM_SIM=true` when you want simulated cooks to train the model
 | `internal/cookcsv/` | The cook export format: `Write` (the dashboard's Export, `GET /api/cooks/{id}/export.csv`) and `Read` (`mise import`). Header block, then one row per reading. Bump `Version` when columns change; `Read` must keep reading older versions. Serials are replaced by `probe-N` |
 | `internal/combustion/` | Pure decoders for the Combustion BLE protocol: probe adverts, MeatNet node UART framing (CA FE sync, CRC-16-CCITT), Probe Status 0x45, Engine Status 0x70, Gauge adverts and Gauge Status 0x60. No I/O. Has tests. |
 | `internal/telemetry/` | `Reading`, the device-neutral sample in °F that everything downstream uses |
+| `cmd/mise/desktop*.go` | mise on Windows when double-clicked: opens the browser, explains errors in plain words, keeps the window open. `desktop_windows.go` has the Windows calls and `desktop_other.go` the stubs. |
 | `internal/source/` | Where readings come from. `ble.go` (tinygo bluetooth: scan adverts, connect to a node, subscribe to UART), `sim.go` (a physical simulator with PI fan control, stall, and spritzes, which are the only lid openings: 1-2 min each), `source.go` (interfaces) |
 | `internal/store/` | SQLite via `modernc.org/sqlite` (pure Go). Migrations embedded from `migrations/NNN_*.sql` and applied in order. Tables: cooks, readings, predictions, model_params, cook_events, animal_factors. `cooks.skip_learning` (set only on import) keeps a cook out of `LearnableCooks` |
 | `internal/estimator/` | The prediction model. No I/O; deterministic (seeded Monte Carlo). See below. |
@@ -163,6 +168,11 @@ Durations in `Params` and `Estimate` are minutes unless the field name ends in
 - **Persistence**: user data lives in `data/mise.db` (Docker bind-mounts
   `./data:/data`). Don't change the journal mode or the default DB path without
   a migration story. Never commit `*.db`.
+- **Windows**: `doubleClicked` (no arguments, alone in its console) picks
+  `runDesktop`; from a terminal mise behaves as on any other system.
+  `keepAwake` runs either way, only while a cook is on. Nothing here can be
+  run on a Mac: check with `GOOS=windows CGO_ENABLED=0 go vet ./...`, and say
+  so if it hasn't been tried on a real PC.
 - **CGO**: the server must build with `CGO_ENABLED=0` (Docker). BLE on macOS
   needs cgo (CoreBluetooth); that is fine for `run`/`bridge`, but don't import
   `source/ble.go` code paths into anything the Docker build needs to link with

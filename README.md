@@ -27,6 +27,18 @@ Open <http://localhost:8080>, pick the meat, weight and pit temperature, and pre
 
 On macOS the first `make run` asks for Bluetooth permission for your terminal app (System Settings → Privacy & Security → Bluetooth). If you see a "can't use Bluetooth yet" error, turn Bluetooth on or grant the permission. mise keeps trying, though macOS may ask you to reopen the terminal app after you grant it. If Bluetooth drops out during a cook, mise picks it up again within about a minute of it coming back.
 
+## Windows
+
+On Windows mise is one file, `mise.exe`, with nothing to install. There is no download yet: `make windows` builds it (on any computer with Go) as `bin/mise.exe`, to copy to the PC. It has not been tried on a real Windows PC yet.
+
+1. Put `mise.exe` in a folder of its own, such as `Documents\mise`. Your cooks are saved beside it, in a `data` folder.
+2. Turn on Bluetooth, and keep the PC within Bluetooth range of the thermometer.
+3. Double-click `mise.exe`. If Windows says it protected your PC, that is because the file isn't signed: click **More info**, then **Run anyway**.
+4. If Windows asks about network access, allow **private networks** to open the dashboard from your phone too. Otherwise click **Cancel**; mise still works on this PC.
+5. The dashboard opens in your browser. Leave the black mise window open while you cook, and close it when you're done.
+
+During a cook, mise keeps the PC from going to sleep by itself. Closing a laptop's lid still puts it to sleep, so leave it open and plugged in. If you close the browser page, double-click `mise.exe` again to bring it back.
+
 ## Where the data lives
 
 Everything is stored in one SQLite file, `data/mise.db`, in this folder. Nothing runs in the background: the file just sits on disk between cooks.
@@ -150,6 +162,14 @@ go run ./cmd/mise import FILE.csv   # load an exported cook (see Sharing cooks)
 go run ./cmd/mise retrain           # relearn the model from history (also happens on finish/delete); restart the dashboard after
 MISE_REPLAY_CSV=export.csv MISE_REPLAY_MEAT=beef_plate_ribs MISE_REPLAY_WEIGHT=4.5 MISE_REPLAY_TARGET=203 \
   go test ./internal/estimator -run Replay -v   # replay a Combustion app CSV export through the estimator
+```
+
+To publish a release, push a version tag from an up-to-date `main`. GitHub then runs the tests, builds `mise.exe` and attaches it to a new release (`.github/workflows/release.yml`):
+
+```sh
+git switch main && git pull
+git tag v0.1.0
+git push origin v0.1.0
 ```
 
 Layout: `cmd/mise` (entry point and the `import`/`calibrate` commands), `internal/cookcsv` (the export file format), `internal/combustion` (BLE packet decoding), `internal/source` (Bluetooth and simulator), `internal/estimator` (model), `internal/cook` (live state, cook lifecycle, learning), `internal/store` (SQLite), `internal/web` (HTTP API and the embedded page).

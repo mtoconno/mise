@@ -245,6 +245,13 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 // Now returns the manager's current time (wall clock, or the source clock).
 func (m *Manager) Now() time.Time { return m.now() }
 
+// Cooking reports whether a cook is in progress.
+func (m *Manager) Cooking() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.active != nil
+}
+
 func (m *Manager) now() time.Time {
 	if m.cfg.Clock != nil {
 		return m.cfg.Clock.Now()
