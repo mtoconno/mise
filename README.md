@@ -16,7 +16,7 @@ A single-page barbecue dashboard for [Combustion Inc.](https://combustion.inc) t
 
 ## Quick start
 
-You need Go 1.27+ (`brew install go`).
+On Windows, [download mise.exe](#windows) instead. Otherwise you need Go 1.27+ (`brew install go`).
 
 ```sh
 make sim     # simulated pit and probe at 60x speed: a 12-hour cook takes 12 minutes
@@ -29,7 +29,7 @@ On macOS the first `make run` asks for Bluetooth permission for your terminal ap
 
 ## Windows
 
-On Windows mise is one file, `mise.exe`, with nothing to install. There is no download yet: `make windows` builds it (on any computer with Go) as `bin/mise.exe`, to copy to the PC. It has not been tried on a real Windows PC yet.
+On Windows mise is one file, with nothing to install: **[download mise.exe](https://github.com/mtoconno/mise/releases/latest/download/mise.exe)**. It has not been tried on a real Windows PC yet, so please [report any problems](https://github.com/mtoconno/mise/issues).
 
 1. Put `mise.exe` in a folder of its own, such as `Documents\mise`. Your cooks are saved beside it, in a `data` folder.
 2. Turn on Bluetooth, and keep the PC within Bluetooth range of the thermometer.
